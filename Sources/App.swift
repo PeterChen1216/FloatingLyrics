@@ -163,6 +163,12 @@ final class KaraokeLabel: NSView {
     }
 }
 
+/// 歌词条上的小按钮。系统按钮的实际外框会比约束定的大一圈，而且大多少跟着图标变，
+/// 换个图标（播放变暂停）背景方块就会挪一下。这里把这一圈去掉，外框严格等于约束定的大小。
+final class BarButton: NSButton {
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
+}
+
 final class DragView: NSView {
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
@@ -189,6 +195,16 @@ enum MusicBridge {
     static var isRunning: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
     }
+
+    /// 让“音乐”做一个动作：playpause、next track、previous track
+    static func send(_ command: String) {
+        guard isRunning else { return }
+        // 脚本编译一次要几十毫秒，编好的留着下次直接用。只在查询那条线程上调用，不用加锁
+        let script = commands[command] ?? NSAppleScript(source: "tell application \"Music\" to \(command)")
+        commands[command] = script
+        script?.executeAndReturnError(nil)
+    }
+    private static var commands: [String: NSAppleScript] = [:]
 
     /// Music 未运行或已停止时返回 nil
     static func query() throws -> PlayerState? {
@@ -224,6 +240,7 @@ final class MusicPoller {
     private let wake = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var pending = false
+    private var commands: [String] = []
     /// 在主线程上回调；sampledAt 是这次进度大约对应的时刻（CACurrentMediaTime）
     var onResult: ((Result, Double) -> Void)?
 
@@ -231,7 +248,12 @@ final class MusicPoller {
         let thread = Thread { [weak self] in
             while let self {
                 self.wake.wait()
-                self.lock.lock(); self.pending = false; self.lock.unlock()
+                self.lock.lock()
+                self.pending = false
+                let commands = self.commands
+                self.commands = []
+                self.lock.unlock()
+                commands.forEach(MusicBridge.send)
                 let asked = CACurrentMediaTime()
                 let result: Result
                 do { result = .state(try MusicBridge.query()) } catch { result = .notAuthorized }
@@ -242,6 +264,12 @@ final class MusicPoller {
         thread.name = "MusicPoller"
         thread.qualityOfService = .userInitiated
         thread.start()
+    }
+
+    /// 切歌、暂停也在这条线程上发，发完马上查一次，界面能立刻跟上
+    func send(_ command: String) {
+        lock.lock(); commands.append(command); lock.unlock()
+        request()
     }
 
     /// 上一次还没查完就不再排队
@@ -267,8 +295,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var background: DragView!
     private let mainLabel = KaraokeLabel()
     private let subLabel = PassthroughLabel(labelWithString: "")
-    private let lockButton = NSButton()
-    private let closeButton = NSButton()
+    private let lockButton = BarButton()
+    private let closeButton = BarButton()
+    private let previousButton = BarButton()
+    private let playButton = BarButton()
+    private let nextButton = BarButton()
     private let handles = [ResizeHandle(), ResizeHandle()]
 
     private var track: TrackInfo?
@@ -282,7 +313,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastFrame = CACurrentMediaTime()
     private var frameLink: AnyObject?
     private var playhead: Double { basePosition + (playing ? CACurrentMediaTime() - baseTime : 0) }
-    private var playing = false
+    private var playing = false { didSet { if playing != oldValue { updatePlayButton() } } }
     private let poller = MusicPoller()
     /// 上一帧显示的是第几行，下一帧先看它还对不对，不用每帧从头找
     private var lineHint: Int?
@@ -426,11 +457,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         handles[0].leadingAnchor.constraint(equalTo: background.leadingAnchor).isActive = true
         handles[1].trailingAnchor.constraint(equalTo: background.trailingAnchor).isActive = true
 
-        // 右上角两个小按钮，鼠标移到歌词条上才出现。
-        // 叉只在解锁时有，点了就把悬浮歌词关掉（菜单或快捷键可以再打开）。
-        for (button, action, inset) in [(closeButton, #selector(toggleVisible), 6.0), (lockButton, #selector(toggleLocked), 32.0)] {
+        // 两个角上的小按钮，鼠标移到歌词条上才出现。
+        // 右上角是叉和锁：叉只在解锁时有，点了就把悬浮歌词关掉（菜单或快捷键可以再打开）。
+        // 左上角是上一首、播放/暂停、下一首，锁没锁都能点。inset 为负表示靠左边。
+        let buttons: [(NSButton, Selector, CGFloat)] = [
+            (closeButton, #selector(toggleVisible), 6), (lockButton, #selector(toggleLocked), 32),
+            (previousButton, #selector(previousTrack), -6), (playButton, #selector(playPause), -32),
+            (nextButton, #selector(nextTrack), -58),
+        ]
+        for (button, action, inset) in buttons {
             button.isBordered = false
             button.title = ""
+            // 默认的按钮按下去图标会往里“陷”一下，位置跟着动；这里只要图标，按下不位移
+            button.setButtonType(.momentaryChange)
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleNone
             button.target = self
             button.action = action
             button.contentTintColor = .white
@@ -442,7 +483,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             background.addSubview(button)
             NSLayoutConstraint.activate([
                 button.topAnchor.constraint(equalTo: background.topAnchor, constant: 6),
-                button.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -inset),
+                inset > 0
+                    ? button.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -inset)
+                    : button.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: -inset),
                 button.widthAnchor.constraint(equalToConstant: 22),
                 button.heightAnchor.constraint(equalToConstant: 22),
             ])
@@ -450,6 +493,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .bold))
         closeButton.toolTip = "关掉悬浮歌词，可以在菜单栏里再打开"
+        previousButton.image = NSImage(systemSymbolName: "backward.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+        previousButton.toolTip = "上一首"
+        nextButton.image = NSImage(systemSymbolName: "forward.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+        nextButton.toolTip = "下一首"
+        updatePlayButton()
 
         panel.contentView = background
         panel.setFrameAutosaveName("LyricsPanel")
@@ -603,8 +653,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ctx.duration = animated ? 0.15 : 0
             lockButton.animator().alphaValue = on ? 1 : 0
             closeButton.animator().alphaValue = on ? 1 : 0
+            playbackButtons.forEach { $0.animator().alphaValue = on ? 1 : 0 }
         }
         handles.forEach { $0.showsGrip = on }
+    }
+
+    private var playbackButtons: [NSButton] { [previousButton, playButton, nextButton] }
+
+    private func updatePlayButton() {
+        playButton.image = NSImage(
+            systemSymbolName: playing ? "pause.fill" : "play.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        playButton.toolTip = playing ? "暂停" : "播放"
+    }
+
+    /// 点了按钮之后的一小段时间里，以按钮为准，不让还没反应过来的旧状态把图标又改回去
+    private var commandedAt = 0.0
+
+    private func command(_ text: String) {
+        commandedAt = CACurrentMediaTime()
+        poller.send(text)
+        // 平时一秒才查一次，点完多查两次，歌名和歌词能跟得快一些
+        for delay in [0.25, 0.6] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.poller.request() }
+        }
+    }
+
+    @objc private func previousTrack() { command("previous track") }
+    @objc private func nextTrack() { command("next track") }
+    @objc private func playPause() {
+        // 不等“音乐”回话，图标和歌词进度先变，点下去马上有反应
+        let now = CACurrentMediaTime()
+        basePosition = playhead
+        baseTime = now
+        slew = 0
+        playing.toggle()
+        command("playpause")
     }
 
     // MARK: 菜单动作
@@ -702,6 +786,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         notAuthorized = false
+        // 刚点过播放/暂停，“音乐”可能还没来得及变，这时候查到的旧状态不算数
+        if state.playing != playing, state.track == track, CACurrentMediaTime() - commandedAt < 0.8 { return }
         // 结果是在后台查的，拿到手时已经过了一小会儿，把这段时间补上
         let now = CACurrentMediaTime()
         let position = state.position + (state.playing ? now - sampledAt : 0)
@@ -768,11 +854,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 showControls(near)
             }
             if locked {
-                // 锁定时整条歌词不接收鼠标，只有鼠标移到那把锁上时才临时接收，这样还能点它解锁
+                // 锁定时整条歌词不接收鼠标，只有鼠标移到锁或者切歌那几个按钮上时才临时接收，这样还能点它们
                 var onButton = false
                 if near {
-                    let rect = panel.convertToScreen(lockButton.convert(lockButton.bounds, to: nil))
-                    onButton = rect.insetBy(dx: -4, dy: -4).contains(mouse)
+                    onButton = ([lockButton] + playbackButtons).contains {
+                        panel.convertToScreen($0.convert($0.bounds, to: nil)).insetBy(dx: -4, dy: -4).contains(mouse)
+                    }
                 }
                 if panel.ignoresMouseEvents == onButton { panel.ignoresMouseEvents = !onButton }
             }
