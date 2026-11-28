@@ -1,18 +1,33 @@
 #!/bin/bash
 # 编译并打包成 build/FloatingLyrics.app（仅支持 Apple 芯片的 Mac）
 #
-#   ./build.sh            编译
-#   ./build.sh --package  编译后再压缩成 dist/FloatingLyrics-<版本>.zip
+#   ./build.sh             编译，临时签名，自己用
+#   ./build.sh --package   编译后压缩成 dist/FloatingLyrics-<版本>.zip
+#   ./build.sh --release   正式签名 + 苹果公证 + 压缩，用于发布
 #
-# 默认用临时签名。有 Developer ID 证书的话可以这样指定：
-#   SIGN_IDENTITY="Developer ID Application: 你的名字 (TEAMID)" ./build.sh --package
+# --release 需要两样东西：
+#   1. 钥匙串里有 Developer ID Application 证书（自动查找，也可以用 SIGN_IDENTITY 指定）
+#   2. 用 notarytool 存好的公证凭据，默认名字是 FloatingLyrics-notary：
+#        xcrun notarytool store-credentials "FloatingLyrics-notary" --apple-id <邮箱> --team-id <团队ID>
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 MIN_MACOS="13.0"
 APP="build/FloatingLyrics.app"
+ZIP="dist/FloatingLyrics-$VERSION.zip"
+MODE="${1:-}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-FloatingLyrics-notary}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+
+if [ "$MODE" = "--release" ] && [ "$SIGN_IDENTITY" = "-" ]; then
+    SIGN_IDENTITY=$(security find-identity -v -p codesigning \
+        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+    if [ -z "$SIGN_IDENTITY" ]; then
+        echo "没有找到 Developer ID Application 证书，无法做正式发布" >&2
+        exit 1
+    fi
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
@@ -43,15 +58,28 @@ EOF
 if [ "$SIGN_IDENTITY" = "-" ]; then
     codesign --force --sign - "$APP"
 else
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+    codesign --force --options runtime --timestamp \
+        --entitlements FloatingLyrics.entitlements --sign "$SIGN_IDENTITY" "$APP"
 fi
-echo "已生成 $APP"
+echo "已生成 $APP（签名：$SIGN_IDENTITY）"
 
-if [ "${1:-}" = "--package" ]; then
-    ZIP="dist/FloatingLyrics-$VERSION.zip"
+if [ "$MODE" = "--package" ] || [ "$MODE" = "--release" ]; then
     mkdir -p dist
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"
+fi
+
+if [ "$MODE" = "--release" ]; then
+    echo "正在提交苹果公证，通常需要几分钟…"
+    xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    # 把公证结果钉在应用上，这样离线也能通过验证，然后重新压缩
+    xcrun stapler staple "$APP"
+    rm -f "$ZIP"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    spctl --assess --type execute --verbose "$APP"
+fi
+
+if [ -f "$ZIP" ] && [ -n "$MODE" ]; then
     echo "已生成 $ZIP"
     shasum -a 256 "$ZIP"
 fi

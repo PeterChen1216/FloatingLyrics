@@ -188,6 +188,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastSignature = ""
     private var shownMain: String?
     private var shownSub: String?
+    private var shownMenuBar: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Prefs.register()
@@ -304,7 +305,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
-        add(menu, "显示歌词", #selector(toggleVisible), checked: visible)
+        add(menu, "悬浮歌词", #selector(toggleVisible), checked: visible)
+        add(menu, "菜单栏歌词", #selector(toggleMenuBar), checked: Prefs.menuBarLyrics)
         add(menu, "锁定（鼠标穿透）", #selector(toggleLocked), checked: locked)
         menu.addItem(.separator())
 
@@ -354,6 +356,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 强制下一次 render 用新样式重绘
         shownMain = nil
         shownSub = nil
+        shownMenuBar = nil
         if visible { panel.orderFrontRegardless() } else { panel.orderOut(nil) }
         render()
     }
@@ -361,6 +364,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 菜单动作
 
     @objc private func toggleVisible() { visible.toggle(); applyAppearance() }
+    @objc private func toggleMenuBar() { defaults.set(!Prefs.menuBarLyrics, forKey: "menuBarLyrics") }
     @objc private func toggleLocked() { locked.toggle(); applyAppearance() }
     @objc private func offsetEarlier() { offset += 0.5 }
     @objc private func offsetLater() { offset -= 0.5 }
@@ -425,10 +429,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 渲染
 
     @objc private func render() {
-        guard visible else { return }
         var main = ""
         var sub = ""
         var progress: Double?
+        var menuBar = ""
 
         if notAuthorized {
             main = "需要权限才能读取播放信息"
@@ -450,6 +454,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let idx = lines.lastIndex(where: { $0.time <= now }) {
                     let line = lines[idx]
                     main = line.text.isEmpty ? "♪" : line.text
+                    menuBar = main
                     if Prefs.karaoke, !line.text.isEmpty {
                         let nextTime = idx + 1 < lines.count ? lines[idx + 1].time : track.duration
                         progress = line.progress(at: now, nextLineTime: nextTime)
@@ -462,6 +467,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 } else {
                     main = heading
+                    menuBar = heading
                     sub = lines.first(where: { !$0.text.isEmpty })?.text ?? ""
                 }
             }
@@ -469,6 +475,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             main = "悬浮歌词"
             sub = "拖动可调整位置，在菜单栏里锁定"
         }
+
+        updateMenuBar(menuBar)
+        guard visible else { return }
 
         if Prefs.secondLine == 3 { sub = "" }
         let size = Prefs.fontSize
@@ -488,6 +497,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             shownSub = sub
         }
         subLabel.isHidden = sub.isEmpty
+    }
+
+    /// 菜单栏歌词：图标右边显示当前这一句，太长就截断
+    private func updateMenuBar(_ text: String) {
+        let wanted = Prefs.menuBarLyrics ? text : ""
+        guard wanted != shownMenuBar, let button = statusItem.button else { return }
+        shownMenuBar = wanted
+        guard !wanted.isEmpty else {
+            button.title = ""
+            button.imagePosition = .imageOnly
+            return
+        }
+        let font = NSFont.menuBarFont(ofSize: 0)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        func width(_ s: String) -> CGFloat { (s as NSString).size(withAttributes: attrs).width }
+
+        var shown = wanted
+        let limit = CGFloat(Prefs.menuBarWidth)
+        if width(shown) > limit {
+            var chars = Array(wanted)
+            while chars.count > 1 {
+                chars.removeLast()
+                shown = String(chars).trimmingCharacters(in: .whitespaces) + "…"
+                if width(shown) <= limit { break }
+            }
+        }
+        button.font = font
+        button.title = " " + shown
+        button.imagePosition = .imageLeading
     }
 
     private func fade(_ label: NSView) {

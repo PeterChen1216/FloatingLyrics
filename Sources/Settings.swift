@@ -21,6 +21,8 @@ enum Prefs {
         "bgOpacity": 0.0,
         "width": 900.0,
         "fade": true,
+        "menuBarLyrics": false,
+        "menuBarWidth": 260.0,
     ]
 
     static func register() { d.register(defaults: defaultValues) }
@@ -36,6 +38,8 @@ enum Prefs {
     static var effect: Int { d.integer(forKey: "effect") }
     static var secondLine: Int { d.integer(forKey: "secondLine") }
     static var fade: Bool { d.bool(forKey: "fade") }
+    static var menuBarLyrics: Bool { d.bool(forKey: "menuBarLyrics") }
+    static var menuBarWidth: Double { min(max(d.double(forKey: "menuBarWidth"), 80), 800) }
     static var karaoke: Bool { d.bool(forKey: "karaoke") }
     static var unsungColor: NSColor { NSColor(hex: d.string(forKey: "unsungColor") ?? "") ?? .white }
     static var textColor: NSColor { NSColor(hex: d.string(forKey: "textColor") ?? "") ?? .white }
@@ -98,8 +102,10 @@ struct SettingsView: View {
     @AppStorage("bgOpacity") private var bgOpacity = 0.0
     @AppStorage("width") private var width = 900.0
     @AppStorage("fade") private var fade = true
+    @AppStorage("menuBarLyrics") private var menuBarLyrics = false
+    @AppStorage("menuBarWidth") private var menuBarWidth = 260.0
 
-    var height: CGFloat = 600
+    var height: CGFloat = 680
 
     private let families = NSFontManager.shared.availableFontFamilies.filter { !$0.hasPrefix(".") }
 
@@ -176,6 +182,13 @@ struct SettingsView: View {
                 Slider(value: $width, in: 400...1800, step: 20) { Text("宽度 \(Int(width))") }
                 Slider(value: $bgOpacity, in: 0...0.8) { Text("锁定时背景") }
                 Toggle("切换歌词时淡入淡出", isOn: $fade)
+            }
+
+            Section("菜单栏") {
+                Toggle("在菜单栏显示当前歌词", isOn: $menuBarLyrics)
+                if menuBarLyrics {
+                    Slider(value: $menuBarWidth, in: 120...500, step: 10) { Text("最大宽度 \(Int(menuBarWidth))") }
+                }
             }
         }
         .formStyle(.grouped)
