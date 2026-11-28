@@ -99,6 +99,8 @@ struct SettingsView: View {
     @AppStorage("width") private var width = 900.0
     @AppStorage("fade") private var fade = true
 
+    var height: CGFloat = 600
+
     private let families = NSFontManager.shared.availableFontFamilies.filter { !$0.hasPrefix(".") }
 
     private let presets: [(name: String, main: String, sub: String)] = [
@@ -177,7 +179,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 600)
+        .frame(width: 440, height: height)
     }
 }
 

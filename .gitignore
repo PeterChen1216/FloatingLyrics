@@ -3,3 +3,4 @@ build/
 *.swp
 xcuserdata/
 .claude/
+dist/

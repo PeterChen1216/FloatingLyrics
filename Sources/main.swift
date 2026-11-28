@@ -23,6 +23,12 @@ if args.count >= 4, args[1] == "--fetch" {
     RunLoop.main.run()
 }
 
+// 生成 README 效果图：FloatingLyrics --snapshot <目录>
+if args.count >= 3, args[1] == "--snapshot" {
+    Snapshot.run(dir: args[2])
+    exit(0)
+}
+
 let app = NSApplication.shared
 let controller = AppController()
 app.delegate = controller
