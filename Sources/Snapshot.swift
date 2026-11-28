@@ -11,6 +11,7 @@ enum Snapshot {
         save(hero(), to: dir + "/hero.png")
         save(themes(), to: dir + "/themes.png")
         demoGIF(to: dir + "/demo.gif")
+        save(lockStates(), to: dir + "/lock.png")
         if let s = settings() { save(s, to: dir + "/settings.png") }
     }
 
@@ -245,6 +246,48 @@ enum Snapshot {
         }
     }
 
+    // MARK: 解锁和锁定
+
+    private static func lockStates() -> NSBitmapImageRep {
+        render(1280, 330) { r in
+            NSBezierPath(roundedRect: r, xRadius: 28, yRadius: 28).addClip()
+            NSGradient(colors: [c("#16263FFF"), c("#274B6BFF"), c("#3F6F7AFF")])?.draw(in: r, angle: 15)
+            glow(NSPoint(x: 200, y: 300), radius: 420, color: c("#63E6BE40"))
+            glow(NSPoint(x: 1100, y: 40), radius: 420, color: c("#74C0FC55"))
+
+            for (i, locked) in [false, true].enumerated() {
+                let bar = NSRect(x: 60 + i * 600, y: 96, width: 560, height: 108)
+                if !locked {
+                    c("#00000073").setFill()
+                    NSBezierPath(roundedRect: bar, xRadius: 14, yRadius: 14).fill()
+                    c("#FFFFFF73").setFill()
+                    for x in [bar.minX + 5, bar.maxX - 9] {
+                        NSBezierPath(roundedRect: NSRect(x: x, y: bar.midY - 14, width: 4, height: 28), xRadius: 2, yRadius: 2).fill()
+                    }
+                }
+                lyric(
+                    in: bar, main: "夜色慢慢落在窗台上", sub: "把心事写进晚风里", progress: 0.55, size: 30,
+                    sung: c("#FFFFFFFF"), unsung: c("#FFFFFF73"))
+
+                let button = NSRect(x: bar.maxX - 40, y: bar.maxY - 28, width: 24, height: 24)
+                c("#0000008C").setFill()
+                NSBezierPath(ovalIn: button).fill()
+                let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+                    .applying(.init(paletteColors: [.white]))
+                if let icon = NSImage(systemSymbolName: locked ? "lock.fill" : "lock.open.fill", accessibilityDescription: nil)?
+                    .withSymbolConfiguration(config) {
+                    let s = icon.size
+                    icon.draw(in: NSRect(x: button.midX - s.width / 2, y: button.midY - s.height / 2, width: s.width, height: s.height))
+                }
+
+                let caption = NSAttributedString(
+                    string: locked ? "锁定：鼠标点的是后面的窗口，移到歌词上才出现这把锁" : "解锁：可以拖动，拉两端改长度",
+                    attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: c("#FFFFFFCC")])
+                caption.draw(at: NSPoint(x: bar.midX - caption.size().width / 2, y: 50))
+            }
+        }
+    }
+
     // MARK: 进度变色动图
 
     private static func demoGIF(to path: String) {
@@ -282,9 +325,9 @@ enum Snapshot {
 
     private static func settings() -> NSBitmapImageRep? {
         _ = NSApplication.shared
-        let host = NSHostingView(rootView: SettingsView(height: 790))
+        let host = NSHostingView(rootView: SettingsView(height: 860))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 790), styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 860), styleMask: [.titled, .closable],
             backing: .buffered, defer: false)
         window.title = "歌词样式"
         window.appearance = NSAppearance(named: .darkAqua)
