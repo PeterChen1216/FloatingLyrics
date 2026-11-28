@@ -14,6 +14,7 @@ enum Snapshot {
         save(lockStates(), to: dir + "/lock.png")
         if let s = settings(tab: 0) { save(s, to: dir + "/settings.png") }
         if let s = settings(tab: 1) { save(s, to: dir + "/settings-more.png") }
+        if let s = settings(tab: 2) { save(s, to: dir + "/settings-shortcuts.png") }
     }
 
     // MARK: 应用图标
@@ -270,19 +271,22 @@ enum Snapshot {
                     in: bar, main: "夜色慢慢落在窗台上", sub: "把心事写进晚风里", progress: 0.55, size: 30,
                     sung: c("#FFFFFFFF"), unsung: c("#FFFFFF73"))
 
-                let button = NSRect(x: bar.maxX - 40, y: bar.maxY - 28, width: 24, height: 24)
-                c("#0000008C").setFill()
-                NSBezierPath(ovalIn: button).fill()
-                let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-                    .applying(.init(paletteColors: [.white]))
-                if let icon = NSImage(systemSymbolName: locked ? "lock.fill" : "lock.open.fill", accessibilityDescription: nil)?
-                    .withSymbolConfiguration(config) {
-                    let s = icon.size
-                    icon.draw(in: NSRect(x: button.midX - s.width / 2, y: button.midY - s.height / 2, width: s.width, height: s.height))
+                // 叉在最右边，锁在它左边；锁定时没有叉，锁的位置不变
+                let names = locked ? ["", "lock.fill"] : ["xmark", "lock.open.fill"]
+                for (n, name) in names.enumerated() where !name.isEmpty {
+                    let button = NSRect(x: bar.maxX - 28 - CGFloat(n) * 26, y: bar.maxY - 28, width: 22, height: 22)
+                    c("#0000008C").setFill()
+                    NSBezierPath(roundedRect: button, xRadius: 8, yRadius: 8).fill()
+                    let config = NSImage.SymbolConfiguration(pointSize: name == "xmark" ? 10 : 11, weight: .semibold)
+                        .applying(.init(paletteColors: [.white]))
+                    if let icon = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+                        let s = icon.size
+                        icon.draw(in: NSRect(x: button.midX - s.width / 2, y: button.midY - s.height / 2, width: s.width, height: s.height))
+                    }
                 }
 
                 let caption = NSAttributedString(
-                    string: locked ? "锁定：鼠标点的是后面的窗口，移到歌词上才出现这把锁" : "解锁：可以拖动，拉两端改长度",
+                    string: locked ? "锁定：鼠标点的是后面的窗口，移上来只出现一把锁" : "解锁：可以拖动。鼠标移上来会出现锁、叉和两端的拖动条",
                     attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: c("#FFFFFFCC")])
                 caption.draw(at: NSPoint(x: bar.midX - caption.size().width / 2, y: 50))
             }

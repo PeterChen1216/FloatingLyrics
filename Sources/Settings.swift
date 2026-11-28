@@ -24,6 +24,11 @@ enum Prefs {
         "fade": true,
         "menuBarLyrics": false,
         "menuBarWidth": 260.0,
+        "autoHide": true,        // 锁定时没有歌词就淡出
+        "screenMode": 0,         // 0 留在拖到的屏幕 1 跟着鼠标所在的屏幕
+        "checkUpdates": true,
+        "hotkeys": true,
+        "quitWithMusic": false,
     ]
 
     static func register() { d.register(defaults: defaultValues) }
@@ -41,6 +46,11 @@ enum Prefs {
     static var fade: Bool { d.bool(forKey: "fade") }
     static var menuBarLyrics: Bool { d.bool(forKey: "menuBarLyrics") }
     static var menuBarWidth: Double { min(max(d.double(forKey: "menuBarWidth"), 80), 800) }
+    static var autoHide: Bool { d.bool(forKey: "autoHide") }
+    static var screenMode: Int { d.integer(forKey: "screenMode") }
+    static var checkUpdates: Bool { d.bool(forKey: "checkUpdates") }
+    static var hotkeys: Bool { d.bool(forKey: "hotkeys") }
+    static var quitWithMusic: Bool { d.bool(forKey: "quitWithMusic") }
     static var karaoke: Bool { d.bool(forKey: "karaoke") }
     static var unsungColor: NSColor { NSColor(hex: d.string(forKey: "unsungColor") ?? "") ?? .white }
     static var textColor: NSColor { NSColor(hex: d.string(forKey: "textColor") ?? "") ?? .white }
@@ -106,11 +116,18 @@ struct SettingsView: View {
     @AppStorage("menuBarLyrics") private var menuBarLyrics = false
     @AppStorage("menuBarWidth") private var menuBarWidth = 260.0
 
+    @AppStorage("autoHide") private var autoHide = true
+    @AppStorage("screenMode") private var screenMode = 0
+    @AppStorage("checkUpdates") private var checkUpdates = true
+    @AppStorage("hotkeys") private var hotkeys = true
+    @AppStorage("quitWithMusic") private var quitWithMusic = false
+    @ObservedObject private var hotkeyCenter = HotkeyCenter.shared
+
     @State var tab = 0
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError = ""
 
-    static func height(for tab: Int) -> CGFloat { tab == 0 ? 430 : 750 }
+    static func height(for tab: Int) -> CGFloat { [515, 830, 370][tab] }
 
     private let families = NSFontManager.shared.availableFontFamilies.filter { !$0.hasPrefix(".") }
 
@@ -149,16 +166,18 @@ struct SettingsView: View {
             Picker("", selection: $tab) {
                 Text("常用").tag(0)
                 Text("更多").tag(1)
+                Text("快捷键").tag(2)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 200)
+            .frame(width: 260)
             .padding(.top, 14)
 
             // 两页都一直留着，换页只是切显示。不然每次切到“更多”都要重建几百个字体的菜单，会卡
             ZStack(alignment: .top) {
                 common.opacity(tab == 0 ? 1 : 0).allowsHitTesting(tab == 0)
                 more.opacity(tab == 1 ? 1 : 0).allowsHitTesting(tab == 1)
+                shortcuts.opacity(tab == 2 ? 1 : 0).allowsHitTesting(tab == 2)
             }
         }
         .frame(width: 440)
@@ -201,8 +220,10 @@ struct SettingsView: View {
 
             Section {
                 Toggle("开机自动启动", isOn: loginBinding)
+                Toggle("“音乐”退出时跟着退出", isOn: $quitWithMusic)
+                Toggle("有新版本时提醒我", isOn: $checkUpdates)
             } footer: {
-                if !loginError.isEmpty { Text(loginError).foregroundStyle(.secondary) }
+                Text(loginError.isEmpty ? "当前版本 \(Updater.currentVersion)" : loginError).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -244,6 +265,11 @@ struct SettingsView: View {
                 Slider(value: $width, in: 300...1800, step: 20) { Text("长度 \(Int(width))") }
                 Slider(value: $bgOpacity, in: 0...0.8) { Text("锁定时背景") }
                 Toggle("换句时淡入淡出", isOn: $fade)
+                Toggle("锁定时，没有歌词就自动隐藏", isOn: $autoHide)
+                Picker("多个显示器", selection: $screenMode) {
+                    Text("留在我拖到的那块").tag(0)
+                    Text("跟着鼠标所在的那块").tag(1)
+                }
             }
 
             Section("菜单栏歌词") {
@@ -251,6 +277,81 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+extension SettingsView {
+    var shortcuts: some View {
+        Form {
+            Section {
+                Toggle("全局快捷键", isOn: $hotkeys)
+            }
+            if hotkeys {
+                Section {
+                    ForEach(HotkeyAction.allCases) { action in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(action.title)
+                                Spacer()
+                                ShortcutRecorder(action: action)
+                            }
+                            if let problem = hotkeyCenter.problems[action] {
+                                Text("没有生效：\(problem)，换一组试试").font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("点右边的按钮，再按下新的组合就能改。按 ⌫ 清掉，按 esc 取消。")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// 点一下进入录制，按下的下一组按键就是新的快捷键
+struct ShortcutRecorder: View {
+    let action: HotkeyAction
+    @State private var label = ""
+    @State private var recording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        Button(recording ? "按下新的快捷键…" : (label.isEmpty ? "未设置" : label)) {
+            recording ? stop() : start()
+        }
+        .frame(minWidth: 110)
+        .onAppear { label = action.shortcut?.label ?? "" }
+        .onDisappear { if recording { stop() } }
+    }
+
+    private func start() {
+        recording = true
+        // 录的时候先把已有的快捷键停掉，不然按到现有的组合会直接触发
+        HotkeyCenter.shared.unregisterAll()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let plain = event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+            if plain, event.keyCode == 53 {            // esc：不改
+                stop()
+            } else if plain, event.keyCode == 51 {     // ⌫：清掉
+                action.save(nil)
+                label = ""
+                stop()
+            } else if let shortcut = Shortcut(event: event) {
+                action.save(shortcut)
+                label = shortcut.label
+                stop()
+            }
+            return nil
+        }
+    }
+
+    private func stop() {
+        recording = false
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        HotkeyCenter.shared.reload()
     }
 }
 

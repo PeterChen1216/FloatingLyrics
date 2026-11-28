@@ -12,12 +12,15 @@ final class ResizeHandle: NSView {
     var leftEdge = false
     var onEnd: (() -> Void)?
     private let grip = CALayer()
+    /// 那条小白条平时不显示，鼠标移到歌词条上才出现；拖动的区域一直都在
+    var showsGrip = false { didSet { grip.opacity = showsGrip ? 1 : 0 } }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
         grip.backgroundColor = NSColor.white.withAlphaComponent(0.45).cgColor
         grip.cornerRadius = 2
+        grip.opacity = 0
         layer?.addSublayer(grip)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -265,6 +268,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let mainLabel = KaraokeLabel()
     private let subLabel = PassthroughLabel(labelWithString: "")
     private let lockButton = NSButton()
+    private let closeButton = NSButton()
     private let handles = [ResizeHandle(), ResizeHandle()]
 
     private var track: TrackInfo?
@@ -284,6 +288,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lineHint: Int?
     // render 每秒要跑上百次，用到的设置在这里存一份，设置变了再更新
     private var karaoke = true
+    private var autoHide = true
+    private var followMouse = false
+    private var hotkeysOn: Bool?
+    /// 鼠标是不是在歌词条上（只在锁定时更新）
+    private var mouseNear = false
+    private var faded = false
+    private var trackChangedAt = 0.0
+    /// 用快捷键调偏移时，在第二行临时提示一下
+    private var flashText = ""
+    private var flashUntil = 0.0
+    /// 鼠标换到另一块屏幕后要停一会儿才跟过去，免得只是路过就跳
+    private var screenCandidate: NSScreen?
+    private var screenSince = 0.0
+    private var newVersion: String?
     private var secondLine = 0
     private var menuBarLyrics = false
     private var notAuthorized = false
@@ -313,6 +331,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(pollMusic), name: NSNotification.Name("com.apple.Music.playerInfo"),
             object: nil)
+
+        HotkeyCenter.shared.handler = { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .toggleVisible: self.toggleVisible()
+            case .toggleLocked: self.toggleLocked()
+            case .earlier: self.offsetEarlier()
+            case .later: self.offsetLater()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
+            object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(appTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil)
+        checkForUpdate()
+        let daily = Timer(timeInterval: 86400, target: self, selector: #selector(checkForUpdate), userInfo: nil, repeats: true)
+        RunLoop.main.add(daily, forMode: .common)
 
         let poll = Timer(timeInterval: 1.0, target: self, selector: #selector(pollMusic), userInfo: nil, repeats: true)
         // 变色跟着屏幕刷新率画（macOS 14 起）；老系统用 60 帧的定时器。
@@ -389,23 +426,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         handles[0].leadingAnchor.constraint(equalTo: background.leadingAnchor).isActive = true
         handles[1].trailingAnchor.constraint(equalTo: background.trailingAnchor).isActive = true
 
-        // 右上角的锁：解锁时一直显示；锁定后鼠标移到歌词上才出现
-        lockButton.isBordered = false
-        lockButton.title = ""
-        lockButton.target = self
-        lockButton.action = #selector(toggleLocked)
-        lockButton.contentTintColor = .white
-        lockButton.wantsLayer = true
-        lockButton.layer?.cornerRadius = 12
-        lockButton.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
-        lockButton.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(lockButton)
-        NSLayoutConstraint.activate([
-            lockButton.topAnchor.constraint(equalTo: background.topAnchor, constant: 4),
-            lockButton.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -16),
-            lockButton.widthAnchor.constraint(equalToConstant: 24),
-            lockButton.heightAnchor.constraint(equalToConstant: 24),
-        ])
+        // 右上角两个小按钮，鼠标移到歌词条上才出现。
+        // 叉只在解锁时有，点了就把悬浮歌词关掉（菜单或快捷键可以再打开）。
+        for (button, action, inset) in [(closeButton, #selector(toggleVisible), 6.0), (lockButton, #selector(toggleLocked), 32.0)] {
+            button.isBordered = false
+            button.title = ""
+            button.target = self
+            button.action = action
+            button.contentTintColor = .white
+            button.wantsLayer = true
+            // 歌词条圆角 14，按钮离边 6，按钮圆角取 14 - 6 = 8，两条弧线才是同心的
+            button.layer?.cornerRadius = 8
+            button.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
+            button.translatesAutoresizingMaskIntoConstraints = false
+            background.addSubview(button)
+            NSLayoutConstraint.activate([
+                button.topAnchor.constraint(equalTo: background.topAnchor, constant: 6),
+                button.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -inset),
+                button.widthAnchor.constraint(equalToConstant: 22),
+                button.heightAnchor.constraint(equalToConstant: 22),
+            ])
+        }
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .bold))
+        closeButton.toolTip = "关掉悬浮歌词，可以在菜单栏里再打开"
 
         panel.contentView = background
         panel.setFrameAutosaveName("LyricsPanel")
@@ -453,6 +497,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if notAuthorized { title = "未获得控制“音乐”的权限" }
         else if let track { title = "\(track.title) — \(track.artist)" }
         else { title = "未在播放" }
+        if let newVersion {
+            add(menu, "有新版本 \(newVersion)，点这里下载", #selector(openReleases))
+            menu.addItem(.separator())
+        }
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
         menu.addItem(.separator())
 
@@ -504,6 +552,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         karaoke = Prefs.karaoke
         secondLine = Prefs.secondLine
         menuBarLyrics = Prefs.menuBarLyrics
+        autoHide = Prefs.autoHide
+        followMouse = Prefs.screenMode == 1
+        if hotkeysOn != Prefs.hotkeys {
+            hotkeysOn = Prefs.hotkeys
+            HotkeyCenter.shared.reload()
+        }
 
         var shadow: NSShadow?
         if Prefs.effect == 0 {
@@ -526,9 +580,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.ignoresMouseEvents = locked
         lockButton.image = NSImage(
             systemSymbolName: locked ? "lock.fill" : "lock.open.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
         lockButton.toolTip = locked ? "解锁，可以拖动和调整长度" : "锁定，鼠标可以点到后面的窗口"
-        lockButton.isHidden = locked
+        closeButton.isHidden = locked
+        mouseNear = panel.frame.contains(NSEvent.mouseLocation)
+        showControls(mouseNear, animated: false)
         handles.forEach { $0.isHidden = locked }
         let opacity = locked ? Prefs.bgOpacity : max(0.35, Prefs.bgOpacity)
         background.layer?.backgroundColor = NSColor.black.withAlphaComponent(opacity).cgColor
@@ -541,14 +597,82 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         render()
     }
 
+    private func showControls(_ on: Bool, animated: Bool = true) {
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = animated ? 0.15 : 0
+            lockButton.animator().alphaValue = on ? 1 : 0
+            closeButton.animator().alphaValue = on ? 1 : 0
+        }
+        handles.forEach { $0.showsGrip = on }
+    }
+
     // MARK: 菜单动作
 
     @objc private func toggleVisible() { visible.toggle(); applyAppearance() }
     @objc private func toggleMenuBar() { defaults.set(!Prefs.menuBarLyrics, forKey: "menuBarLyrics") }
     @objc private func toggleLocked() { locked.toggle(); applyAppearance() }
-    @objc private func offsetEarlier() { offset += 0.5 }
-    @objc private func offsetLater() { offset -= 0.5 }
-    @objc private func offsetReset() { offset = 0 }
+    @objc private func offsetEarlier() { offset += 0.5; flashOffset() }
+    @objc private func offsetLater() { offset -= 0.5; flashOffset() }
+    @objc private func offsetReset() { offset = 0; flashOffset() }
+    /// “音乐”退出时跟着退出（设置里可以开）
+    @objc private func appTerminated(_ note: Notification) {
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if app?.bundleIdentifier == "com.apple.Music", Prefs.quitWithMusic { NSApp.terminate(nil) }
+    }
+
+    @objc private func openReleases() { NSWorkspace.shared.open(Updater.releasesPage) }
+
+    private func flashOffset() {
+        flashText = offset == 0 ? "歌词时间：没有偏移" : String(format: "歌词时间：%@ %.1f 秒", offset > 0 ? "提前" : "延后", abs(offset))
+        flashUntil = CACurrentMediaTime() + 1.5
+    }
+
+    @objc private func checkForUpdate() {
+        guard Prefs.checkUpdates else { return }
+        Task { @MainActor in self.newVersion = await Updater.newerVersion() }
+    }
+
+    // MARK: 多显示器
+
+    /// 把歌词条挪到另一块屏幕上，保持它在屏幕里的相对位置
+    private func move(to target: NSScreen, from current: NSScreen?) {
+        let old = panel.frame
+        let a = (current ?? target).visibleFrame, b = target.visibleFrame
+        var frame = old
+        frame.size.width = min(old.width, b.width)
+        func unit(_ v: CGFloat) -> CGFloat { min(max(v, 0), 1) }
+        let fx = a.width > old.width ? unit((old.minX - a.minX) / (a.width - old.width)) : 0.5
+        let fy = a.height > old.height ? unit((old.minY - a.minY) / (a.height - old.height)) : 0
+        frame.origin.x = b.minX + fx * (b.width - frame.width)
+        frame.origin.y = b.minY + fy * (b.height - frame.height)
+        panel.setFrame(frame, display: true)
+    }
+
+    /// 拔掉显示器之后，歌词条如果落在了屏幕外面，就挪回主屏幕
+    @objc private func screensChanged() {
+        guard let main = NSScreen.main else { return }
+        let onScreen = NSScreen.screens.contains { $0.frame.intersection(panel.frame).width > 60 }
+        if !onScreen { move(to: main, from: nil) }
+    }
+
+    private func followMouseScreen(now: Double) {
+        guard followMouse, visible, NSScreen.screens.count > 1, NSEvent.pressedMouseButtons == 0 else {
+            screenCandidate = nil
+            return
+        }
+        let mouse = NSEvent.mouseLocation
+        guard let target = NSScreen.screens.first(where: { $0.frame.contains(mouse) }), target != panel.screen else {
+            screenCandidate = nil
+            return
+        }
+        if screenCandidate != target {
+            screenCandidate = target
+            screenSince = now
+        } else if now - screenSince > 0.6 {
+            move(to: target, from: panel.screen)
+            screenCandidate = nil
+        }
+    }
     @objc private func quit() { NSApp.terminate(nil) }
 
     @objc private func pickSource(_ sender: NSMenuItem) {
@@ -591,6 +715,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         playing = state.playing
         if state.track != track {
+            trackChangedAt = now
             track = state.track
             loadLyrics(for: state.track)
         }
@@ -633,21 +758,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             link.isPaused = !(playing && visible && karaoke)
         }
 
-        if locked, visible {
-            // 锁定时整条歌词不接收鼠标，只有鼠标移到那把锁上时才临时接收，这样还能点它解锁
+        if visible {
+            // 锁、叉和两端的小白条平时都不显示，鼠标移到歌词条上才出现，免得挡歌词
             let mouse = NSEvent.mouseLocation
             let near = panel.frame.contains(mouse)
-            if lockButton.isHidden == near { lockButton.isHidden = !near }
-            var onButton = false
-            if near {
-                let rect = panel.convertToScreen(lockButton.convert(lockButton.bounds, to: nil))
-                onButton = rect.insetBy(dx: -4, dy: -4).contains(mouse)
+            if near != mouseNear {
+                mouseNear = near
+                showControls(near)
             }
-            if panel.ignoresMouseEvents == onButton { panel.ignoresMouseEvents = !onButton }
+            if locked {
+                // 锁定时整条歌词不接收鼠标，只有鼠标移到那把锁上时才临时接收，这样还能点它解锁
+                var onButton = false
+                if near {
+                    let rect = panel.convertToScreen(lockButton.convert(lockButton.bounds, to: nil))
+                    onButton = rect.insetBy(dx: -4, dy: -4).contains(mouse)
+                }
+                if panel.ignoresMouseEvents == onButton { panel.ignoresMouseEvents = !onButton }
+            }
         }
+
+        followMouseScreen(now: t)
 
         var main = ""
         var sub = ""
+        // 这会儿没有词可看（间奏，或者这首歌没搜到歌词）
+        var quiet = false
         var progress: Double?
         var menuBar = ""
 
@@ -665,12 +800,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .missing:
                 main = heading
                 sub = "未找到歌词"
+                quiet = t - trackChangedAt > 4
             case .loaded(let result):
                 let now = playhead + offset
                 let lines = result.lines
                 if let idx = lineIndex(in: lines, at: now) {
                     let line = lines[idx]
                     main = line.text.isEmpty ? "♪" : line.text
+                    quiet = line.text.isEmpty
                     menuBar = main
                     if karaoke, !line.text.isEmpty {
                         let nextTime = idx + 1 < lines.count ? lines[idx + 1].time : track.duration
@@ -695,6 +832,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         updateMenuBar(menuBar)
         guard visible else { return }
+
+        // 锁定时没词就淡出，有词了再回来；鼠标移上来也会显示，方便点锁
+        let hide = autoHide && locked && quiet && !mouseNear
+        if hide != faded {
+            faded = hide
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.4
+                panel.animator().alphaValue = hide ? 0 : 1
+            }
+        }
+        if t < flashUntil { sub = flashText }
 
         if secondLine == 3 { sub = "" }
         if shownMain != main {
