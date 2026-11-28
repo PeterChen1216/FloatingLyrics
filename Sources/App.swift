@@ -480,7 +480,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func openSettings() { SettingsWindow.show() }
+    // 名字故意不叫 openSettings：新系统会给“看起来像设置”的菜单项自动配一个齿轮图标
+    @objc private func showStyleWindow() { SettingsWindow.show() }
 
     private func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -537,7 +538,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle: "歌词来源", action: nil, keyEquivalent: "").submenu = sub
         }
         menu.addItem(.separator())
-        add(menu, "设置…", #selector(openSettings), key: ",")
+        add(menu, "设置…", #selector(showStyleWindow))
         add(menu, "退出", #selector(quit), key: "q")
     }
 
