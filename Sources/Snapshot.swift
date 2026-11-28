@@ -272,12 +272,16 @@ enum Snapshot {
                     sung: c("#FFFFFFFF"), unsung: c("#FFFFFF73"))
 
                 // 叉在最右边，锁在它左边；锁定时没有叉，锁的位置不变
-                let names = locked ? ["", "lock.fill"] : ["xmark", "lock.open.fill"]
-                for (n, name) in names.enumerated() where !name.isEmpty {
-                    let button = NSRect(x: bar.maxX - 28 - CGFloat(n) * 26, y: bar.maxY - 28, width: 22, height: 22)
+                // 左上角是上一首、播放/暂停、下一首，锁没锁都有
+                let right = locked ? ["", "lock.fill"] : ["xmark", "lock.open.fill"]
+                let left = ["backward.fill", "pause.fill", "forward.fill"]
+                let spots = right.enumerated().map { ($1, bar.maxX - 28 - CGFloat($0) * 26) }
+                    + left.enumerated().map { ($1, bar.minX + 6 + CGFloat($0) * 26) }
+                for (name, x) in spots where !name.isEmpty {
+                    let button = NSRect(x: x, y: bar.maxY - 28, width: 22, height: 22)
                     c("#0000008C").setFill()
                     NSBezierPath(roundedRect: button, xRadius: 8, yRadius: 8).fill()
-                    let config = NSImage.SymbolConfiguration(pointSize: name == "xmark" ? 10 : 11, weight: .semibold)
+                    let config = NSImage.SymbolConfiguration(pointSize: name.hasPrefix("lock") ? 11 : name.hasSuffix("ward.fill") ? 9 : 10, weight: .semibold)
                         .applying(.init(paletteColors: [.white]))
                     if let icon = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
                         let s = icon.size
@@ -286,7 +290,7 @@ enum Snapshot {
                 }
 
                 let caption = NSAttributedString(
-                    string: locked ? "锁定：鼠标点的是后面的窗口，移上来只出现一把锁" : "解锁：可以拖动。鼠标移上来会出现锁、叉和两端的拖动条",
+                    string: locked ? "锁定：鼠标点的是后面的窗口，移上来只出现锁和切歌按钮" : "解锁：可以拖动。鼠标移上来会出现按钮和两端的拖动条",
                     attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: c("#FFFFFFCC")])
                 caption.draw(at: NSPoint(x: bar.midX - caption.size().width / 2, y: 50))
             }
