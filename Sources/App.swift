@@ -210,6 +210,47 @@ enum MusicBridge {
     }
 }
 
+/// 向“音乐”查询一次要五六十毫秒。放在主线程上每秒查一次，动画每秒就会顿一下，
+/// 所以单独开一条线程专门干这件事，脚本也只在这条线程上创建和执行。
+final class MusicPoller {
+    enum Result {
+        case state(PlayerState?)
+        case notAuthorized
+    }
+
+    private let wake = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var pending = false
+    /// 在主线程上回调；sampledAt 是这次进度大约对应的时刻（CACurrentMediaTime）
+    var onResult: ((Result, Double) -> Void)?
+
+    init() {
+        let thread = Thread { [weak self] in
+            while let self {
+                self.wake.wait()
+                self.lock.lock(); self.pending = false; self.lock.unlock()
+                let asked = CACurrentMediaTime()
+                let result: Result
+                do { result = .state(try MusicBridge.query()) } catch { result = .notAuthorized }
+                let sampledAt = (asked + CACurrentMediaTime()) / 2
+                DispatchQueue.main.async { self.onResult?(result, sampledAt) }
+            }
+        }
+        thread.name = "MusicPoller"
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    /// 上一次还没查完就不再排队
+    func request() {
+        lock.lock()
+        let busy = pending
+        pending = true
+        lock.unlock()
+        if !busy { wake.signal() }
+    }
+}
+
 // MARK: - 主控制器
 
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -238,22 +279,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var frameLink: AnyObject?
     private var playhead: Double { basePosition + (playing ? CACurrentMediaTime() - baseTime : 0) }
     private var playing = false
+    private let poller = MusicPoller()
+    /// 上一帧显示的是第几行，下一帧先看它还对不对，不用每帧从头找
+    private var lineHint: Int?
+    // render 每秒要跑上百次，用到的设置在这里存一份，设置变了再更新
+    private var karaoke = true
+    private var secondLine = 0
+    private var menuBarLyrics = false
     private var notAuthorized = false
 
     private let defaults = UserDefaults.standard
-    private var visible: Bool {
-        get { defaults.object(forKey: "visible") as? Bool ?? true }
-        set { defaults.set(newValue, forKey: "visible") }
-    }
-    private var locked: Bool {
-        get { defaults.bool(forKey: "locked") }
-        set { defaults.set(newValue, forKey: "locked") }
-    }
+    private var visible = true { didSet { defaults.set(visible, forKey: "visible") } }
+    private var locked = false { didSet { defaults.set(locked, forKey: "locked") } }
     /// 正数表示歌词提前
-    private var offset: Double {
-        get { defaults.double(forKey: "offset") }
-        set { defaults.set(newValue, forKey: "offset") }
-    }
+    private var offset = 0.0 { didSet { defaults.set(offset, forKey: "offset") } }
     private var lastSignature = ""
     private var shownMain: String?
     private var shownSub: String?
@@ -261,6 +300,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Prefs.register()
+        visible = defaults.bool(forKey: "visible")
+        locked = defaults.bool(forKey: "locked")
+        offset = defaults.double(forKey: "offset")
+        poller.onResult = { [weak self] result, at in self?.apply(result, sampledAt: at) }
         NotificationCenter.default.addObserver(
             self, selector: #selector(defaultsChanged), name: UserDefaults.didChangeNotification, object: nil)
         buildPanel()
@@ -411,41 +454,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else if let track { title = "\(track.title) — \(track.artist)" }
         else { title = "未在播放" }
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
-        if case .loaded(let r) = lyrics {
-            let wordSync = r.lines.contains { $0.words != nil }
-            menu.addItem(
-                withTitle: "歌词来源：\(r.source)\(wordSync ? "（逐词时间轴）" : "（逐行）")", action: nil,
-                keyEquivalent: "")
-        }
         menu.addItem(.separator())
 
         add(menu, "悬浮歌词", #selector(toggleVisible), checked: visible)
-        add(menu, "菜单栏歌词", #selector(toggleMenuBar), checked: Prefs.menuBarLyrics)
-        add(menu, "锁定（鼠标穿透）", #selector(toggleLocked), checked: locked)
+        add(menu, "菜单栏歌词", #selector(toggleMenuBar), checked: menuBarLyrics)
+        add(menu, "锁定", #selector(toggleLocked), checked: locked)
         menu.addItem(.separator())
 
-        menu.addItem(withTitle: String(format: "时间偏移：%+.1f 秒", offset), action: nil, keyEquivalent: "")
-        add(menu, "歌词提前 0.5 秒", #selector(offsetEarlier))
-        add(menu, "歌词延后 0.5 秒", #selector(offsetLater))
-        add(menu, "重置偏移", #selector(offsetReset))
-        menu.addItem(.separator())
+        // 不常用的两组收进子菜单：对不上时调时间，配错了换来源
+        let timing = NSMenu()
+        add(timing, "提前 0.5 秒", #selector(offsetEarlier))
+        add(timing, "延后 0.5 秒", #selector(offsetLater))
+        add(timing, "重置", #selector(offsetReset))
+        let timingTitle = offset == 0 ? "歌词时间" : String(format: "歌词时间（%+.1f 秒）", offset)
+        menu.addItem(withTitle: timingTitle, action: nil, keyEquivalent: "").submenu = timing
 
-        add(menu, "歌词样式…", #selector(openSettings), key: ",")
-        add(menu, "重新搜索歌词", #selector(reloadLyrics))
         if let track {
-            // 自动选的歌词不对时，可以手动换一个来源，只对当前这首歌生效
             let current = sourceOverride[track.key] ?? "auto"
             let sub = NSMenu()
-            for (id, name) in [("auto", "自动"), ("kugou", "酷狗（逐字）"), ("netease", "网易云"), ("lrclib", "LRCLIB")] {
+            if case .loaded(let r) = lyrics {
+                let wordSync = r.lines.contains { $0.words != nil }
+                sub.addItem(withTitle: "现在用的：\(r.source)\(wordSync ? "（逐字）" : "（逐行）")", action: nil, keyEquivalent: "")
+                sub.addItem(.separator())
+            }
+            // 只对当前这首歌生效
+            for (id, name) in [("auto", "自动"), ("kugou", "酷狗"), ("netease", "网易云"), ("lrclib", "LRCLIB")] {
                 let item = sub.addItem(withTitle: name, action: #selector(pickSource(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = id
                 item.state = id == current ? .on : .off
             }
-            let parent = menu.addItem(withTitle: "这首歌的歌词来源", action: nil, keyEquivalent: "")
-            parent.submenu = sub
+            sub.addItem(.separator())
+            add(sub, "重新搜索", #selector(reloadLyrics))
+            menu.addItem(withTitle: "歌词来源", action: nil, keyEquivalent: "").submenu = sub
         }
         menu.addItem(.separator())
+        add(menu, "设置…", #selector(openSettings), key: ",")
         add(menu, "退出", #selector(quit), key: "q")
     }
 
@@ -457,6 +501,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func applyAppearance() {
         lastSignature = Prefs.signature
+        karaoke = Prefs.karaoke
+        secondLine = Prefs.secondLine
+        menuBarLyrics = Prefs.menuBarLyrics
 
         var shadow: NSShadow?
         if Prefs.effect == 0 {
@@ -519,39 +566,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 播放状态
 
-    @objc private func pollMusic() {
-        do {
-            let asked = CACurrentMediaTime()
-            let state = try MusicBridge.query()
-            // 问“音乐”要进度本身要花几十毫秒，拿到的数已经是旧的了，补上一半的耗时
-            let lag = (CACurrentMediaTime() - asked) / 2
-            notAuthorized = false
-            guard let state else {
-                track = nil
-                lyrics = .idle
-                playing = false
-                return
-            }
-            // 偏差大（拖了进度、切歌、暂停）就直接对时；小偏差交给 render 慢慢追，画面不会跳
-            let position = state.position + (state.playing ? lag : 0)
-            let err = position - playhead
-            if state.playing != playing || state.track != track || abs(err) > 0.4 {
-                basePosition = position
-                baseTime = CACurrentMediaTime()
-                slew = 0
-            } else if state.playing {
-                slew = abs(err) > 0.03 ? err * 0.6 : 0
-            }
-            playing = state.playing
-            if state.track != track {
-                track = state.track
-                loadLyrics(for: state.track)
-            }
-        } catch {
-            notAuthorized = true
+    @objc private func pollMusic() { poller.request() }
+
+    private func apply(_ result: MusicPoller.Result, sampledAt: Double) {
+        guard case .state(let found) = result, let state = found else {
+            if case .notAuthorized = result { notAuthorized = true } else { notAuthorized = false }
             track = nil
             lyrics = .idle
             playing = false
+            return
+        }
+        notAuthorized = false
+        // 结果是在后台查的，拿到手时已经过了一小会儿，把这段时间补上
+        let now = CACurrentMediaTime()
+        let position = state.position + (state.playing ? now - sampledAt : 0)
+        // 偏差大（拖了进度、切歌、暂停）就直接对时；小偏差交给 render 慢慢追，画面不会跳
+        let err = position - playhead
+        if state.playing != playing || state.track != track || abs(err) > 0.4 {
+            basePosition = position
+            baseTime = now
+            slew = 0
+        } else if state.playing {
+            slew = abs(err) > 0.03 ? err * 0.6 : 0
+        }
+        playing = state.playing
+        if state.track != track {
+            track = state.track
+            loadLyrics(for: state.track)
         }
     }
 
@@ -589,7 +630,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             slew -= step
         }
         if #available(macOS 14.0, *), let link = frameLink as? CADisplayLink {
-            link.isPaused = !(playing && visible && Prefs.karaoke)
+            link.isPaused = !(playing && visible && karaoke)
         }
 
         if locked, visible {
@@ -627,16 +668,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .loaded(let result):
                 let now = playhead + offset
                 let lines = result.lines
-                if let idx = lines.lastIndex(where: { $0.time <= now }) {
+                if let idx = lineIndex(in: lines, at: now) {
                     let line = lines[idx]
                     main = line.text.isEmpty ? "♪" : line.text
                     menuBar = main
-                    if Prefs.karaoke, !line.text.isEmpty {
+                    if karaoke, !line.text.isEmpty {
                         let nextTime = idx + 1 < lines.count ? lines[idx + 1].time : track.duration
                         progress = line.progress(at: now, nextLineTime: nextTime)
                     }
                     let next = lines[(idx + 1)...].first(where: { !$0.text.isEmpty })?.text ?? ""
-                    switch Prefs.secondLine {
+                    switch secondLine {
                     case 1: sub = line.translation ?? ""
                     case 2: sub = next
                     default: sub = line.translation ?? next
@@ -655,9 +696,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMenuBar(menuBar)
         guard visible else { return }
 
-        if Prefs.secondLine == 3 { sub = "" }
-        let size = Prefs.fontSize
+        if secondLine == 3 { sub = "" }
         if shownMain != main {
+            let size = Prefs.fontSize
             // 样式变化（shownMain 为 nil）时不做动画，只有换句时才淡入淡出
             if Prefs.fade, shownMain != nil { fade(mainLabel) }
             mainLabel.alignment = Prefs.alignment
@@ -669,15 +710,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mainLabel.progress = progress
         if shownSub != sub {
             if Prefs.fade, shownSub != nil { fade(subLabel) }
-            subLabel.attributedStringValue = styled(sub, font: Prefs.font(size: size * 0.62), color: Prefs.subColor)
+            subLabel.attributedStringValue = styled(
+                sub, font: Prefs.font(size: Prefs.fontSize * 0.62), color: Prefs.subColor)
             shownSub = sub
         }
         subLabel.isHidden = sub.isEmpty
     }
 
+    private func lineIndex(in lines: [LyricLine], at now: Double) -> Int? {
+        if let i = lineHint, i < lines.count, lines[i].time <= now, i + 1 == lines.count || lines[i + 1].time > now {
+            return i
+        }
+        lineHint = lines.lastIndex(where: { $0.time <= now })
+        return lineHint
+    }
+
     /// 菜单栏歌词：图标右边显示当前这一句，太长就截断
     private func updateMenuBar(_ text: String) {
-        let wanted = Prefs.menuBarLyrics ? text : ""
+        let wanted = menuBarLyrics ? text : ""
         guard wanted != shownMenuBar, let button = statusItem.button else { return }
         shownMenuBar = wanted
         guard !wanted.isEmpty else {

@@ -12,7 +12,8 @@ enum Snapshot {
         save(themes(), to: dir + "/themes.png")
         demoGIF(to: dir + "/demo.gif")
         save(lockStates(), to: dir + "/lock.png")
-        if let s = settings() { save(s, to: dir + "/settings.png") }
+        if let s = settings(tab: 0) { save(s, to: dir + "/settings.png") }
+        if let s = settings(tab: 1) { save(s, to: dir + "/settings-more.png") }
     }
 
     // MARK: 应用图标
@@ -323,13 +324,13 @@ enum Snapshot {
 
     // MARK: 设置窗口（真实界面）
 
-    private static func settings() -> NSBitmapImageRep? {
+    private static func settings(tab: Int) -> NSBitmapImageRep? {
         _ = NSApplication.shared
-        let host = NSHostingView(rootView: SettingsView(height: 860))
+        let host = NSHostingView(rootView: SettingsView(tab: tab))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 860), styleMask: [.titled, .closable],
-            backing: .buffered, defer: false)
-        window.title = "歌词样式"
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: SettingsView.height(for: tab)),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "设置"
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = host
         window.layoutIfNeeded()

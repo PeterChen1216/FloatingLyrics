@@ -84,6 +84,8 @@ if [ "$MODE" = "--release" ]; then
 fi
 
 if [ -f "$ZIP" ] && [ -n "$MODE" ]; then
+    # 校验值和安装包一起发布，下载的人可以用 shasum -a 256 -c 核对
+    (cd dist && shasum -a 256 "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
     echo "已生成 $ZIP"
-    shasum -a 256 "$ZIP"
+    cat "$ZIP.sha256"
 fi
