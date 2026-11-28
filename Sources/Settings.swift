@@ -125,9 +125,13 @@ struct SettingsView: View {
 
     @State var tab = 0
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var launchWithMusic = SettingsView.watcher.status == .enabled
     @State private var loginError = ""
 
-    static func height(for tab: Int) -> CGFloat { [515, 830, 370][tab] }
+    /// 后台守候的那个小进程，见 main.swift 里的 --watch
+    private static let watcher = SMAppService.agent(plistName: "local.floatinglyrics.watcher.plist")
+
+    static func height(for tab: Int) -> CGFloat { [547, 830, 370][tab] }
 
     private let families = NSFontManager.shared.availableFontFamilies.filter { !$0.hasPrefix(".") }
 
@@ -146,18 +150,27 @@ struct SettingsView: View {
             set: { hex.wrappedValue = NSColor($0).hexString })
     }
 
-    /// 开机自启交给系统管理，开关直接反映系统里的状态
-    private var loginBinding: Binding<Bool> {
+    /// 开机自启和跟着“音乐”打开都交给系统管理，开关直接反映系统里的状态。
+    /// 两个只能开一个：开机就启动的话，程序一直都在，再跟着“音乐”打开没有意义。
+    private func startBinding(login: Bool) -> Binding<Bool> {
         Binding(
-            get: { launchAtLogin },
+            get: { login ? launchAtLogin : launchWithMusic },
             set: { on in
+                let mine = login ? SMAppService.mainApp : Self.watcher
+                let other = login ? Self.watcher : SMAppService.mainApp
                 do {
-                    if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                    if on {
+                        try mine.register()
+                        if other.status == .enabled { try? other.unregister() }
+                    } else {
+                        try mine.unregister()
+                    }
                     loginError = ""
                 } catch {
-                    loginError = "没设置成功，可以到 系统设置 › 通用 › 登录项 里手动添加"
+                    loginError = "没设置成功，看看 系统设置 › 通用 › 登录项 里是不是把 FloatingLyrics 关掉了"
                 }
                 launchAtLogin = SMAppService.mainApp.status == .enabled
+                launchWithMusic = Self.watcher.status == .enabled
             })
     }
 
@@ -219,7 +232,8 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("开机自动启动", isOn: loginBinding)
+                Toggle("开机自动启动", isOn: startBinding(login: true))
+                Toggle("“音乐”打开时跟着打开", isOn: startBinding(login: false))
                 Toggle("“音乐”退出时跟着退出", isOn: $quitWithMusic)
                 Toggle("有新版本时提醒我", isOn: $checkUpdates)
             } footer: {

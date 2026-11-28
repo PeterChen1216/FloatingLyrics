@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="0.3.1"
+VERSION="0.3.2"
 MIN_MACOS="13.0"
 APP="build/FloatingLyrics.app"
 ZIP="dist/FloatingLyrics-$VERSION.zip"
@@ -55,6 +55,24 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>读取“音乐”当前播放的歌曲和进度，用来显示同步歌词。</string>
+</dict>
+</plist>
+EOF
+
+# “音乐”打开时跟着打开：一个由系统在登录时拉起的后台守候进程，用户在设置里打开才会注册
+mkdir -p "$APP/Contents/Library/LaunchAgents"
+cat > "$APP/Contents/Library/LaunchAgents/local.floatinglyrics.watcher.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>local.floatinglyrics.watcher</string>
+    <key>BundleProgram</key><string>Contents/MacOS/FloatingLyrics</string>
+    <key>ProgramArguments</key>
+    <array><string>FloatingLyrics</string><string>--watch</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ProcessType</key><string>Background</string>
 </dict>
 </plist>
 EOF
