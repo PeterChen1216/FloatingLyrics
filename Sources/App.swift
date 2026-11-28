@@ -7,6 +7,54 @@ final class LyricsPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// 歌词条左右两端的拖动条，用来调整长度
+final class ResizeHandle: NSView {
+    var leftEdge = false
+    var onEnd: (() -> Void)?
+    private let grip = CALayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        grip.backgroundColor = NSColor.white.withAlphaComponent(0.45).cgColor
+        grip.cornerRadius = 2
+        layer?.addSublayer(grip)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let h = min(28, bounds.height * 0.45)
+        grip.frame = NSRect(x: bounds.midX - 2, y: bounds.midY - h / 2, width: 4, height: h)
+    }
+
+    // 歌词窗口永远不是当前窗口，系统默认的光标区域不生效，要自己处理
+    override func updateTrackingAreas() {
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds, options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+    override func cursorUpdate(with event: NSEvent) { NSCursor.resizeLeftRight.set() }
+    override func mouseEntered(with event: NSEvent) { NSCursor.resizeLeftRight.set() }
+    override func mouseExited(with event: NSEvent) { NSCursor.arrow.set() }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        let startX = NSEvent.mouseLocation.x
+        let start = window.frame
+        let maxWidth = window.screen?.visibleFrame.width ?? 2400
+        while let e = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]), e.type != .leftMouseUp {
+            let dx = NSEvent.mouseLocation.x - startX
+            let width = (min(max(start.width + (leftEdge ? -dx : dx), 300), maxWidth)).rounded()
+            var frame = start
+            frame.size.width = width
+            if leftEdge { frame.origin.x = start.maxX - width }
+            window.setFrame(frame, display: true)
+        }
+        onEnd?()
+    }
+}
+
 /// 不拦截鼠标的文字标签，让拖动事件落到背景上
 final class PassthroughLabel: NSTextField {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -25,6 +73,12 @@ final class KaraokeLabel: NSView {
     var progress: Double? {
         didSet { if progress != oldValue { needsDisplay = true } }
     }
+
+    /// 左边不透明、右边全透明，用来在已唱和未唱之间做过渡
+    private static let edge = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: [CGColor(red: 0, green: 0, blue: 0, alpha: 1), CGColor(red: 0, green: 0, blue: 0, alpha: 0)] as CFArray,
+        locations: [0, 1])!
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override var intrinsicContentSize: NSSize {
@@ -86,16 +140,23 @@ final class KaraokeLabel: NSView {
             sung.draw(at: origin)
             return
         }
-        let split = ox + px
-        NSGraphicsContext.saveGraphicsState()
-        NSRect(x: split, y: 0, width: max(0, bounds.maxX - split), height: bounds.height).clip()
-        unsung.draw(at: origin)
-        NSGraphicsContext.restoreGraphicsState()
-
-        NSGraphicsContext.saveGraphicsState()
-        NSRect(x: 0, y: 0, width: max(0, split), height: bounds.height).clip()
-        sung.draw(at: origin)
-        NSGraphicsContext.restoreGraphicsState()
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        // 分界处不是一刀切，而是一小段渐变，这样进度往前走的时候看起来是“染”过去的
+        // 渐变以进度为中心，一半在前一半在后；行首和行尾收一下，保证开头不提前亮、结尾能染满
+        let feather = max(6, textSize.height * 0.3)
+        let lead = max(min(feather / 2, px), feather - (textSize.width - px))
+        let split = ox + px + lead
+        let from = CGPoint(x: split - feather, y: 0), to = CGPoint(x: split, y: 0)
+        for (text, mode) in [(unsung, CGBlendMode.destinationOut), (sung, CGBlendMode.destinationIn)] {
+            ctx.saveGState()
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            text.draw(at: origin)
+            ctx.setBlendMode(mode)
+            ctx.drawLinearGradient(
+                Self.edge, start: from, end: to, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        }
     }
 }
 
@@ -162,12 +223,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var background: DragView!
     private let mainLabel = KaraokeLabel()
     private let subLabel = PassthroughLabel(labelWithString: "")
+    private let lockButton = NSButton()
+    private let handles = [ResizeHandle(), ResizeHandle()]
 
     private var track: TrackInfo?
     private var lyrics: LyricsState = .idle
     private var cache: [String: LyricsResult] = [:]
+    private var sourceOverride: [String: String] = [:]
     private var basePosition = 0.0
-    private var baseTime = Date()
+    private var baseTime = CACurrentMediaTime()
+    /// 还没补上的对时误差，在 render 里一点点摊掉，不让进度突然跳一下
+    private var slew = 0.0
+    private var lastFrame = CACurrentMediaTime()
+    private var frameLink: AnyObject?
+    private var playhead: Double { basePosition + (playing ? CACurrentMediaTime() - baseTime : 0) }
     private var playing = false
     private var notAuthorized = false
 
@@ -203,7 +272,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             object: nil)
 
         let poll = Timer(timeInterval: 1.0, target: self, selector: #selector(pollMusic), userInfo: nil, repeats: true)
-        let tick = Timer(timeInterval: 1.0 / 30, target: self, selector: #selector(render), userInfo: nil, repeats: true)
+        // 变色跟着屏幕刷新率画（macOS 14 起）；老系统用 60 帧的定时器。
+        // 屏幕刷新的回调在不需要的时候会暂停，所以另外留一个慢的定时器负责状态变化。
+        var interval = 1.0 / 60
+        if #available(macOS 14.0, *) {
+            let link = mainLabel.displayLink(target: self, selector: #selector(frame(_:)))
+            link.add(to: .main, forMode: .common)
+            frameLink = link
+            interval = 0.1
+        }
+        let tick = Timer(timeInterval: interval, target: self, selector: #selector(render), userInfo: nil, repeats: true)
         RunLoop.main.add(poll, forMode: .common)
         RunLoop.main.add(tick, forMode: .common)
         pollMusic()
@@ -248,6 +326,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stack.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -20),
             mainLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             subLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        // 两端的拖动条：解锁时可以拖着改长度
+        handles[0].leftEdge = true
+        for handle in handles {
+            handle.translatesAutoresizingMaskIntoConstraints = false
+            handle.onEnd = { [weak self] in
+                guard let self else { return }
+                self.defaults.set(Double(self.panel.frame.width), forKey: "width")
+            }
+            background.addSubview(handle)
+            NSLayoutConstraint.activate([
+                handle.topAnchor.constraint(equalTo: background.topAnchor),
+                handle.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+                handle.widthAnchor.constraint(equalToConstant: 14),
+            ])
+        }
+        handles[0].leadingAnchor.constraint(equalTo: background.leadingAnchor).isActive = true
+        handles[1].trailingAnchor.constraint(equalTo: background.trailingAnchor).isActive = true
+
+        // 右上角的锁：解锁时一直显示；锁定后鼠标移到歌词上才出现
+        lockButton.isBordered = false
+        lockButton.title = ""
+        lockButton.target = self
+        lockButton.action = #selector(toggleLocked)
+        lockButton.contentTintColor = .white
+        lockButton.wantsLayer = true
+        lockButton.layer?.cornerRadius = 12
+        lockButton.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
+        lockButton.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(lockButton)
+        NSLayoutConstraint.activate([
+            lockButton.topAnchor.constraint(equalTo: background.topAnchor, constant: 4),
+            lockButton.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -16),
+            lockButton.widthAnchor.constraint(equalToConstant: 24),
+            lockButton.heightAnchor.constraint(equalToConstant: 24),
         ])
 
         panel.contentView = background
@@ -318,6 +432,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         add(menu, "歌词样式…", #selector(openSettings), key: ",")
         add(menu, "重新搜索歌词", #selector(reloadLyrics))
+        if let track {
+            // 自动选的歌词不对时，可以手动换一个来源，只对当前这首歌生效
+            let current = sourceOverride[track.key] ?? "auto"
+            let sub = NSMenu()
+            for (id, name) in [("auto", "自动"), ("kugou", "酷狗（逐字）"), ("netease", "网易云"), ("lrclib", "LRCLIB")] {
+                let item = sub.addItem(withTitle: name, action: #selector(pickSource(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = id
+                item.state = id == current ? .on : .off
+            }
+            let parent = menu.addItem(withTitle: "这首歌的歌词来源", action: nil, keyEquivalent: "")
+            parent.submenu = sub
+        }
         menu.addItem(.separator())
         add(menu, "退出", #selector(quit), key: "q")
     }
@@ -350,6 +477,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if frame != panel.frame { panel.setFrame(frame, display: true) }
 
         panel.ignoresMouseEvents = locked
+        lockButton.image = NSImage(
+            systemSymbolName: locked ? "lock.fill" : "lock.open.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
+        lockButton.toolTip = locked ? "解锁，可以拖动和调整长度" : "锁定，鼠标可以点到后面的窗口"
+        lockButton.isHidden = locked
+        handles.forEach { $0.isHidden = locked }
         let opacity = locked ? Prefs.bgOpacity : max(0.35, Prefs.bgOpacity)
         background.layer?.backgroundColor = NSColor.black.withAlphaComponent(opacity).cgColor
 
@@ -371,6 +504,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func offsetReset() { offset = 0 }
     @objc private func quit() { NSApp.terminate(nil) }
 
+    @objc private func pickSource(_ sender: NSMenuItem) {
+        guard let track, let id = sender.representedObject as? String else { return }
+        sourceOverride[track.key] = id == "auto" ? nil : id
+        cache[track.key] = nil
+        loadLyrics(for: track)
+    }
+
     @objc private func reloadLyrics() {
         guard let track else { return }
         cache[track.key] = nil
@@ -381,7 +521,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func pollMusic() {
         do {
+            let asked = CACurrentMediaTime()
             let state = try MusicBridge.query()
+            // 问“音乐”要进度本身要花几十毫秒，拿到的数已经是旧的了，补上一半的耗时
+            let lag = (CACurrentMediaTime() - asked) / 2
             notAuthorized = false
             guard let state else {
                 track = nil
@@ -389,11 +532,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 playing = false
                 return
             }
-            // 只在偏差明显或播放状态变化时重新对时，避免每秒校准造成进度条抖动
-            let expected = basePosition + (playing ? Date().timeIntervalSince(baseTime) : 0)
-            if state.playing != playing || state.track != track || abs(state.position - expected) > 0.15 {
-                basePosition = state.position
-                baseTime = Date()
+            // 偏差大（拖了进度、切歌、暂停）就直接对时；小偏差交给 render 慢慢追，画面不会跳
+            let position = state.position + (state.playing ? lag : 0)
+            let err = position - playhead
+            if state.playing != playing || state.track != track || abs(err) > 0.4 {
+                basePosition = position
+                baseTime = CACurrentMediaTime()
+                slew = 0
+            } else if state.playing {
+                slew = abs(err) > 0.03 ? err * 0.6 : 0
             }
             playing = state.playing
             if state.track != track {
@@ -415,8 +562,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lyrics = .loading
         Task { @MainActor in
-            let result = await LyricsFetcher.fetch(track)
-            guard self.track == track else { return }
+            let source = self.sourceOverride[track.key] ?? "auto"
+            let result = await LyricsFetcher.fetch(track, only: source)
+            guard self.track == track, (self.sourceOverride[track.key] ?? "auto") == source else { return }
             if let result {
                 self.cache[track.key] = result
                 self.lyrics = .loaded(result)
@@ -428,7 +576,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 渲染
 
+    @objc private func frame(_ link: AnyObject) { render() }
+
     @objc private func render() {
+        let t = CACurrentMediaTime()
+        let dt = min(t - lastFrame, 0.1)
+        lastFrame = t
+        if slew != 0 {
+            // 最多让播放速度快或慢 8%，肉眼看不出来
+            let step = max(-dt * 0.08, min(dt * 0.08, slew))
+            basePosition += step
+            slew -= step
+        }
+        if #available(macOS 14.0, *), let link = frameLink as? CADisplayLink {
+            link.isPaused = !(playing && visible && Prefs.karaoke)
+        }
+
+        if locked, visible {
+            // 锁定时整条歌词不接收鼠标，只有鼠标移到那把锁上时才临时接收，这样还能点它解锁
+            let mouse = NSEvent.mouseLocation
+            let near = panel.frame.contains(mouse)
+            if lockButton.isHidden == near { lockButton.isHidden = !near }
+            var onButton = false
+            if near {
+                let rect = panel.convertToScreen(lockButton.convert(lockButton.bounds, to: nil))
+                onButton = rect.insetBy(dx: -4, dy: -4).contains(mouse)
+            }
+            if panel.ignoresMouseEvents == onButton { panel.ignoresMouseEvents = !onButton }
+        }
+
         var main = ""
         var sub = ""
         var progress: Double?
@@ -449,7 +625,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 main = heading
                 sub = "未找到歌词"
             case .loaded(let result):
-                let now = basePosition + (playing ? Date().timeIntervalSince(baseTime) : 0) + offset
+                let now = playhead + offset
                 let lines = result.lines
                 if let idx = lines.lastIndex(where: { $0.time <= now }) {
                     let line = lines[idx]

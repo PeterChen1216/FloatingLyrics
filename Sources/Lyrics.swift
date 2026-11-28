@@ -133,8 +133,21 @@ enum LRC {
     private static let tag = try! NSRegularExpression(
         pattern: #"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]"#)
     private static let credit = try! NSRegularExpression(
-        pattern: #"^\s*(作词|作曲|编曲|制作|监制|和声|合声|吉他|贝斯|鼓|键盘|弦乐|录音|混音|母带|出品|发行|词|曲|OP|SP|Producer|Composer|Lyricist|Arranger)[^:：]{0,20}[:：]"#,
+        pattern: #"^\s*(作词|作詞|作曲|编曲|編曲|制作|製作|监制|監製|和声|和聲|合声|吉他|贝斯|鼓|键盘|弦乐|录音|錄音|混音|母带|出品|发行|發行|原唱|翻唱|演唱|歌手|词|詞|曲|OP|SP|Producer|Composer|Lyricist|Arranger)[^:：]{0,20}[:：]"#,
         options: [.caseInsensitive])
+
+    /// “作词：xxx”这类制作信息，不算歌词
+    static func isCredit(_ text: String) -> Bool {
+        credit.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    /// 开头二十秒里“歌手 - 歌名”或“某某：某某”这样的行，基本都是标题和制作信息
+    static func isHeader(_ line: LyricLine) -> Bool {
+        guard line.time < 20 else { return false }
+        if line.text.contains(" - ") { return true }
+        let head = line.text.prefix(12)
+        return head.contains("：") || head.contains(":")
+    }
 
     static func parse(_ source: String) -> [LyricLine] {
         var out: [LyricLine] = []
@@ -179,6 +192,76 @@ enum LRC {
     }
 }
 
+// MARK: - 酷狗 KRC（逐字时间轴）
+
+enum KRC {
+    private static let key: [UInt8] = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105]
+    private static let lineRe = try! NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
+    private static let wordRe = try! NSRegularExpression(pattern: #"<(\d+),(\d+),\d+>([^<]*)"#)
+
+    /// 接口返回的是 base64：去掉 4 字节文件头，异或，再 zlib 解压
+    static func decode(_ base64: String) -> [LyricLine]? {
+        guard let raw = Data(base64Encoded: base64), raw.count > 8, raw.prefix(4) == Data("krc1".utf8) else {
+            return nil
+        }
+        var bytes = [UInt8](raw.dropFirst(4))
+        for i in bytes.indices { bytes[i] ^= key[i % key.count] }
+        // NSData 的 zlib 解的是裸 deflate，要跳过 2 字节的 zlib 头
+        guard let inflated = try? (Data(bytes.dropFirst(2)) as NSData).decompressed(using: .zlib) else { return nil }
+        return parse(String(decoding: inflated as Data, as: UTF8.self))
+    }
+
+    static func parse(_ source: String) -> [LyricLine] {
+        var lines: [LyricLine] = []
+        var translations: [String] = []
+
+        for raw in source.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\r\u{FEFF}"))
+            if line.hasPrefix("[language:") {
+                translations = translation(fromTag: String(line.dropFirst(10).dropLast()))
+                continue
+            }
+            let ns = line as NSString
+            guard let m = lineRe.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { continue }
+            let start = (Double(ns.substring(with: m.range(at: 1))) ?? 0) / 1000
+            let body = ns.substring(with: m.range(at: 3))
+            let bodyNS = body as NSString
+
+            var words: [LyricWord] = []
+            for w in wordRe.matches(in: body, range: NSRange(location: 0, length: bodyNS.length)) {
+                let offset = (Double(bodyNS.substring(with: w.range(at: 1))) ?? 0) / 1000
+                let duration = (Double(bodyNS.substring(with: w.range(at: 2))) ?? 0) / 1000
+                words.append(LyricWord(start: start + offset, duration: duration, text: bodyNS.substring(with: w.range(at: 3))))
+            }
+            // 去掉行尾空格，保证居中时不偏
+            while let last = words.last, last.text.trimmingCharacters(in: .whitespaces).isEmpty { words.removeLast() }
+            if let last = words.indices.last {
+                var end = words[last].text
+                while end.hasSuffix(" ") { end.removeLast() }
+                words[last] = LyricWord(start: words[last].start, duration: words[last].duration, text: end)
+            }
+            let text = words.isEmpty ? body : words.map(\.text).joined()
+            lines.append(LyricLine(time: start, text: text, translation: nil, words: words.isEmpty ? nil : words))
+        }
+
+        // 翻译按行号对应，要在过滤制作信息之前配上
+        if translations.count == lines.count {
+            for i in lines.indices where !translations[i].isEmpty { lines[i].translation = translations[i] }
+        }
+        return lines.filter { !LRC.isCredit($0.text) && !LRC.isHeader($0) }.sorted { $0.time < $1.time }
+    }
+
+    /// [language:] 标签里是 base64 的 JSON，type 为 1 的是翻译
+    private static func translation(fromTag tag: String) -> [String] {
+        guard let data = Data(base64Encoded: tag),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let content = obj["content"] as? [[String: Any]],
+              let item = content.first(where: { ($0["type"] as? Int) == 1 }),
+              let rows = item["lyricContent"] as? [[String]] else { return [] }
+        return rows.map { $0.joined().trimmingCharacters(in: .whitespaces) }
+    }
+}
+
 // MARK: - 匹配
 
 enum Matcher {
@@ -207,6 +290,12 @@ enum Matcher {
             (0x4E00...0x9FFF).contains($0.value) || (0x3040...0x30FF).contains($0.value)
                 || (0xAC00...0xD7AF).contains($0.value)
         }
+    }
+
+    static func artistMatches(_ track: TrackInfo, _ artists: [String]) -> Bool {
+        let want = norm(track.artist)
+        guard !want.isEmpty else { return true }
+        return artists.map(norm).contains { !$0.isEmpty && (want.contains($0) || $0.contains(want)) }
     }
 
     static func score(track: TrackInfo, name: String, artists: [String], duration: Double) -> Int {
@@ -238,13 +327,56 @@ enum LyricsFetcher {
         return URLSession(configuration: c)
     }()
 
-    static func fetch(_ track: TrackInfo) async -> LyricsResult? {
-        let cjk = Matcher.hasCJK(track.title + track.artist)
-        let order: [(TrackInfo) async -> LyricsResult?] = cjk ? [netease, lrclib] : [lrclib, netease]
-        for provider in order {
-            if let r = await provider(track), !r.lines.isEmpty { return r }
+    /// 手动指定来源时只查那一个
+    static func fetch(_ track: TrackInfo, only source: String) async -> LyricsResult? {
+        switch source {
+        case "kugou": return await kugou(track)
+        case "netease": return await netease(track)
+        case "lrclib": return await lrclib(track)
+        default: return await fetch(track)
         }
-        return nil
+    }
+
+    static func fetch(_ track: TrackInfo) async -> LyricsResult? {
+        if Matcher.hasCJK(track.title + track.artist) {
+            // 中日韩歌曲：酷狗有逐字时间轴，网易云有翻译。
+            // 酷狗的文件质量参差，所以先拿网易云的时间轴，用来核对酷狗的版本对不对
+            let neteaseResult = await netease(track)
+            let kugouResult = await kugou(track, reference: neteaseResult?.lines)
+            if let kugouResult {
+                // 网易云的翻译是人工的，有的话优先用它。前提是两边确实是同一个版本
+                if let neteaseResult, neteaseResult.lines.contains(where: { $0.translation != nil }),
+                   agrees(kugouResult.lines, with: neteaseResult.lines) {
+                    let merged = borrowTranslations(for: kugouResult.lines, from: neteaseResult.lines)
+                    return LyricsResult(lines: merged, source: "酷狗，翻译来自网易云")
+                }
+                return kugouResult
+            }
+            if let neteaseResult { return neteaseResult }
+            return await lrclib(track)
+        }
+
+        // 其他歌曲：LRCLIB 有逐词时间轴就用它，没有的话看酷狗有没有
+        let lrclibResult = await lrclib(track)
+        if let lrclibResult, lrclibResult.lines.contains(where: { $0.words != nil }) { return lrclibResult }
+        if let kugouResult = await kugou(track) { return kugouResult }
+        if let lrclibResult { return lrclibResult }
+        return await netease(track)
+    }
+
+    /// 两边时间轴略有出入，按开始时间最接近的一行配对
+    private static func borrowTranslations(for lines: [LyricLine], from source: [LyricLine]) -> [LyricLine] {
+        let translated = source.filter { $0.translation != nil }
+        guard !translated.isEmpty else { return lines }
+        return lines.map { line in
+            var l = line
+            l.translation = nil
+            if let nearest = translated.min(by: { abs($0.time - line.time) < abs($1.time - line.time) }),
+               abs(nearest.time - line.time) < 0.8 {
+                l.translation = nearest.translation
+            }
+            return l
+        }
     }
 
     private static func json(_ url: URL, headers: [String: String]) async -> Any? {
@@ -306,6 +438,92 @@ enum LyricsFetcher {
         return nil
     }
 
+    // 酷狗：非官方接口，中文歌覆盖好，提供每个字的真实时间
+    static func kugou(_ track: TrackInfo, reference: [LyricLine]? = nil) async -> LyricsResult? {
+        let headers = ["User-Agent": "Mozilla/5.0"]
+        // 酷狗用繁体搜不到，先转成简体；带歌手搜不到再只用歌名试一次
+        func simplified(_ s: String) -> String {
+            s.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? s
+        }
+        let title = simplified(Matcher.cleanTitle(track.title))
+        let artist = simplified(track.artist)
+        var candidates: [[String: Any]] = []
+        for keyword in artist.isEmpty ? [title] : ["\(artist) - \(title)", title] {
+            guard let u = url("https://lyrics.kugou.com/search", [
+                "ver": "1", "man": "yes", "client": "pc", "hash": "", "keyword": keyword,
+                "duration": String(Int(track.duration * 1000)),
+            ]), let obj = await json(u, headers: headers) as? [String: Any],
+                  let found = obj["candidates"] as? [[String: Any]] else { continue }
+            candidates = found.filter { Matcher.artistMatches(track, [$0["singer"] as? String ?? ""]) }
+            if !candidates.isEmpty { break }
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // 同分时按酷狗自己的推荐分排
+        let ranked = candidates.compactMap { c -> (Int, Int, String, String)? in
+            guard let key = c["accesskey"] as? String else { return nil }
+            let id = (c["id"] as? String) ?? (c["id"] as? Int).map(String.init) ?? ""
+            // 酷狗上翻唱版本很多，时间轴和原唱对不上，所以歌手必须对得上
+            guard Matcher.artistMatches(track, [c["singer"] as? String ?? ""]) else { return nil }
+            let s = Matcher.score(
+                track: track, name: c["song"] as? String ?? "", artists: [c["singer"] as? String ?? ""],
+                duration: (c["duration"] as? Double ?? 0) / 1000)
+            return s >= 4 && !id.isEmpty ? (s, c["score"] as? Int ?? 0, id, key) : nil
+        }.sorted { ($0.0, $0.1) > ($1.0, $1.1) }
+
+        // 酷狗的歌词是用户上传的，同一首歌常有好几份，其中可能混着时间轴整体偏移的。
+        // 所以多下载几份互相比对，选和其他版本最一致的那份；网易云的时间轴也算一票。
+        let top = Array(ranked.prefix(6))
+        let fetched = await withTaskGroup(of: (Int, [LyricLine]?).self) { group -> [[LyricLine]?] in
+            for (i, c) in top.enumerated() {
+                group.addTask { (i, await download(id: c.2, key: c.3, headers: headers)) }
+            }
+            var out = [[LyricLine]?](repeating: nil, count: top.count)
+            for await (i, lines) in group { out[i] = lines }
+            return out
+        }
+        let valid = fetched.compactMap { $0 }
+        guard !valid.isEmpty else { return nil }
+
+        var best = 0
+        var bestSupport = -1.0
+        for (i, candidate) in valid.enumerated() {
+            var support = 0.0
+            for (j, other) in valid.enumerated() where j != i && agrees(candidate, with: other) { support += 1 }
+            if let reference, agrees(candidate, with: reference) { support += 1.5 }
+            if support > bestSupport {
+                best = i
+                bestSupport = support
+            }
+        }
+        return LyricsResult(lines: valid[best], source: "酷狗")
+    }
+
+    private static func download(id: String, key: String, headers: [String: String]) async -> [LyricLine]? {
+        guard let u = url("https://lyrics.kugou.com/download", [
+            "ver": "1", "client": "pc", "id": id, "accesskey": key, "fmt": "krc", "charset": "utf8",
+        ]), let obj = await json(u, headers: headers) as? [String: Any],
+              let content = obj["content"] as? String,
+              let lines = KRC.decode(content), lines.count > 3,
+              lines.contains(where: { $0.words != nil }), looksSane(lines) else { return nil }
+        return lines
+    }
+
+    /// 酷狗的歌词是用户上传的，质量参差：跳过翻唱版本和时间明显标错的
+    private static func looksSane(_ lines: [LyricLine]) -> Bool {
+        if lines.prefix(5).contains(where: { $0.text.contains("翻唱") }) { return false }
+        return !lines.contains { ($0.words ?? []).contains { $0.duration > 12 } }
+    }
+
+    /// 参照歌词里的大多数行，都能在这份歌词里找到开始时间相近的一行，才算同一个版本
+    static func agrees(_ lines: [LyricLine], with reference: [LyricLine]?) -> Bool {
+        guard let reference else { return true }
+        let sample = reference.filter { !$0.text.isEmpty }.prefix(30)
+        guard sample.count >= 5 else { return true }
+        let close = sample.filter { ref in lines.contains { abs($0.time - ref.time) < 1.0 } }.count
+        return Double(close) / Double(sample.count) >= 0.6
+    }
+
     // 网易云：非官方接口，中文歌覆盖好，带翻译
     static func netease(_ track: TrackInfo) async -> LyricsResult? {
         let headers = [
@@ -322,9 +540,11 @@ enum LyricsFetcher {
         let ranked = songs.compactMap { song -> (Int, Int)? in
             guard let id = song["id"] as? Int else { return nil }
             let artists = (song["ar"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+            let duration = (song["dt"] as? Double ?? 0) / 1000
+            // 歌手对不上的多半是翻唱或同名的另一首歌，只有时长几乎一样才接受
+            if !Matcher.artistMatches(track, artists), abs(duration - track.duration) > 1.5 { return nil }
             let s = Matcher.score(
-                track: track, name: song["name"] as? String ?? "", artists: artists,
-                duration: (song["dt"] as? Double ?? 0) / 1000)
+                track: track, name: song["name"] as? String ?? "", artists: artists, duration: duration)
             return (s, id)
         }.filter { $0.0 >= 4 }.sorted { $0.0 > $1.0 }
 

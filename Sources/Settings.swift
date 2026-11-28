@@ -19,7 +19,7 @@ enum Prefs {
         "secondLine": 0,         // 0 翻译优先 1 仅翻译 2 下一句 3 不显示
         "alignment": 1,          // 0 左 1 中 2 右
         "bgOpacity": 0.0,
-        "width": 900.0,
+        "width": 640.0,
         "fade": true,
         "menuBarLyrics": false,
         "menuBarWidth": 260.0,
@@ -100,7 +100,7 @@ struct SettingsView: View {
     @AppStorage("secondLine") private var secondLine = 0
     @AppStorage("alignment") private var alignment = 1
     @AppStorage("bgOpacity") private var bgOpacity = 0.0
-    @AppStorage("width") private var width = 900.0
+    @AppStorage("width") private var width = 640.0
     @AppStorage("fade") private var fade = true
     @AppStorage("menuBarLyrics") private var menuBarLyrics = false
     @AppStorage("menuBarWidth") private var menuBarWidth = 260.0
@@ -179,7 +179,7 @@ struct SettingsView: View {
                     Text("居中").tag(1)
                     Text("靠右").tag(2)
                 }.pickerStyle(.segmented)
-                Slider(value: $width, in: 400...1800, step: 20) { Text("宽度 \(Int(width))") }
+                Slider(value: $width, in: 300...1800, step: 20) { Text("宽度 \(Int(width))") }
                 Slider(value: $bgOpacity, in: 0...0.8) { Text("锁定时背景") }
                 Toggle("切换歌词时淡入淡出", isOn: $fade)
             }

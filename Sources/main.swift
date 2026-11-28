@@ -29,6 +29,12 @@ if args.count >= 3, args[1] == "--snapshot" {
     exit(0)
 }
 
+// 生成应用图标：FloatingLyrics --icon <目录>
+if args.count >= 3, args[1] == "--icon" {
+    Snapshot.icon(dir: args[2])
+    exit(0)
+}
+
 let app = NSApplication.shared
 let controller = AppController()
 app.delegate = controller

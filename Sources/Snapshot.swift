@@ -14,6 +14,111 @@ enum Snapshot {
         if let s = settings() { save(s, to: dir + "/settings.png") }
     }
 
+    // MARK: 应用图标
+
+    /// FloatingLyrics --icon <目录>：生成 AppIcon.iconset，再用 iconutil 转成 icns
+    static func icon(dir: String) {
+        let set = dir + "/AppIcon.iconset"
+        try? FileManager.default.createDirectory(atPath: set, withIntermediateDirectories: true)
+        for (pt, scale) in [(16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2)] {
+            save(iconImage(pixels: pt * scale), to: "\(set)/icon_\(pt)x\(pt)\(scale == 2 ? "@2x" : "").png")
+        }
+        save(iconImage(pixels: 512), to: dir + "/icon.png")
+    }
+
+    /// 图标画在 1024 的坐标里：一块圆角底板，上面三行“歌词”，中间那行唱到一半
+    private static func iconImage(pixels: Int) -> NSBitmapImageRep {
+        render(pixels, pixels, scale: 1) { _ in
+            let t = NSAffineTransform()
+            t.scale(by: CGFloat(pixels) / 1024)
+            t.concat()
+
+            let body = NSBezierPath(roundedRect: NSRect(x: 100, y: 100, width: 824, height: 824), xRadius: 186, yRadius: 186)
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
+            shadow.shadowBlurRadius = 24 * CGFloat(pixels) / 1024
+            shadow.shadowOffset = NSSize(width: 0, height: -12 * CGFloat(pixels) / 1024)
+            shadow.set()
+            c("#2A2356FF").setFill()
+            body.fill()
+            NSGraphicsContext.restoreGraphicsState()
+
+            NSGraphicsContext.saveGraphicsState()
+            body.addClip()
+            NSGradient(colors: [c("#3A2FA8FF"), c("#7A3AC8FF"), c("#F0528CFF")])?.draw(in: body.bounds, angle: -55)
+            glow(NSPoint(x: 280, y: 880), radius: 560, color: c("#6CA8FF99"))
+            glow(NSPoint(x: 880, y: 160), radius: 520, color: c("#FFB06C88"))
+
+            // 底板边缘的一圈高光，上亮下暗，像玻璃的厚度
+            rim(NSRect(x: 100, y: 100, width: 824, height: 824), radius: 186, width: 7, top: 0.55, bottom: 0.06)
+
+            // 三行“歌词”都是透明玻璃条，中间那行里有一段唱过的实心部分
+            let k = CGFloat(pixels) / 1024
+            glass(NSRect(x: 236, y: 658, width: 380, height: 84), top: 0.36, bottom: 0.12, scale: k)
+            glass(NSRect(x: 236, y: 282, width: 300, height: 84), top: 0.36, bottom: 0.12, scale: k)
+            glass(NSRect(x: 224, y: 444, width: 576, height: 136), top: 0.30, bottom: 0.10, scale: k)
+            glass(NSRect(x: 238, y: 458, width: 350, height: 108), top: 1.0, bottom: 0.84, scale: k, glow: true)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    private static func pill(_ r: NSRect, radius: CGFloat? = nil) -> NSBezierPath {
+        let rad = radius ?? r.height / 2
+        return NSBezierPath(roundedRect: r, xRadius: rad, yRadius: rad)
+    }
+
+    /// 沿着形状内侧画一圈渐变描边
+    private static func rim(_ r: NSRect, radius: CGFloat? = nil, width: CGFloat, top: CGFloat, bottom: CGFloat) {
+        let rad = radius ?? r.height / 2
+        let ring = pill(r, radius: rad)
+        ring.append(pill(r.insetBy(dx: width, dy: width), radius: max(0, rad - width)))
+        ring.windingRule = .evenOdd
+        NSGraphicsContext.saveGraphicsState()
+        ring.addClip()
+        NSGradient(colors: [
+            NSColor.white.withAlphaComponent(bottom), NSColor.white.withAlphaComponent(bottom * 0.6),
+            NSColor.white.withAlphaComponent(top),
+        ])?.draw(in: r, angle: 80)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// 一块玻璃：下面有投影，本体上亮下淡，顶部一道高光，边缘一圈亮边
+    private static func glass(
+        _ r: NSRect, top: CGFloat, bottom: CGFloat, scale k: CGFloat, glow: Bool = false
+    ) {
+        let shape = pill(r)
+        // 投影只画在形状外面，不然会把透明的玻璃染黑
+        NSGraphicsContext.saveGraphicsState()
+        let outside = NSBezierPath(rect: NSRect(x: 0, y: 0, width: 1024, height: 1024))
+        outside.append(shape)
+        outside.windingRule = .evenOdd
+        outside.addClip()
+        let shadow = NSShadow()
+        shadow.shadowColor = glow ? NSColor.white.withAlphaComponent(0.5) : c("#1A103AFF").withAlphaComponent(0.4)
+        shadow.shadowBlurRadius = (glow ? 34 : 26) * k
+        shadow.shadowOffset = NSSize(width: 0, height: glow ? 0 : -14 * k)
+        shadow.set()
+        NSColor.black.setFill()
+        shape.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSGradient(colors: [
+            NSColor.white.withAlphaComponent(bottom), NSColor.white.withAlphaComponent((top + bottom) / 2),
+            NSColor.white.withAlphaComponent(top),
+        ])?.draw(in: shape, angle: 90)
+
+        // 顶部的高光
+        NSGraphicsContext.saveGraphicsState()
+        shape.addClip()
+        let shine = NSRect(x: r.minX + r.height * 0.3, y: r.midY + r.height * 0.08, width: r.width - r.height * 0.6, height: r.height * 0.34)
+        NSGradient(starting: NSColor.white.withAlphaComponent(0), ending: NSColor.white.withAlphaComponent(glow ? 0.0 : 0.28))?
+            .draw(in: pill(shine), angle: 90)
+        NSGraphicsContext.restoreGraphicsState()
+
+        rim(r, width: max(4, r.height * 0.05), top: glow ? 1.0 : 0.85, bottom: glow ? 0.5 : 0.16)
+    }
+
     // MARK: 画布
 
     private static func render(_ w: Int, _ h: Int, scale: Int = 2, _ draw: (NSRect) -> Void) -> NSBitmapImageRep {
