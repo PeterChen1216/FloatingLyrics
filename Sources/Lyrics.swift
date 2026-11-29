@@ -123,8 +123,12 @@ struct TrackInfo: Equatable, Sendable {
 }
 
 struct LyricsResult: Sendable {
-    let lines: [LyricLine]
-    let source: String
+    var lines: [LyricLine]
+    var source: String
+    /// 这份歌词对应的那个录音有多长。同一首歌有好几个版本，时长是判断是不是同一个版本最可靠的依据
+    var duration: Double = 0
+    /// 时间有没有和别的来源核对过
+    var verified = false
 }
 
 // MARK: - LRC 解析
@@ -337,31 +341,58 @@ enum LyricsFetcher {
         }
     }
 
+    /// 自动选歌词。每份歌词在用之前都要过一遍核对：
+    /// 1. 先定一个“参照”：网易云和 LRCLIB 里，录音时长和正在放的这首最接近的那份。
+    /// 2. 酷狗有每个字的时间，但文件是用户传的，错的不少。它的时间必须和参照对得上，
+    ///    或者整体挪一个固定的值之后对得上，才会用。
+    /// 3. 酷狗通不过，就用参照自己（只有每句的时间，但是对的）。
+    /// 4. 实在没有东西可以核对，才直接用酷狗，并且在菜单里标明没核对过。
     static func fetch(_ track: TrackInfo) async -> LyricsResult? {
-        if Matcher.hasCJK(track.title + track.artist) {
-            // 中日韩歌曲：酷狗有逐字时间轴，网易云有翻译。
-            // 酷狗的文件质量参差，所以先拿网易云的时间轴，用来核对酷狗的版本对不对
-            let neteaseResult = await netease(track)
-            let kugouResult = await kugou(track, reference: neteaseResult?.lines)
-            if let kugouResult {
-                // 网易云的翻译是人工的，有的话优先用它。前提是两边确实是同一个版本
-                if let neteaseResult, neteaseResult.lines.contains(where: { $0.translation != nil }),
-                   agrees(kugouResult.lines, with: neteaseResult.lines) {
-                    let merged = borrowTranslations(for: kugouResult.lines, from: neteaseResult.lines)
-                    return LyricsResult(lines: merged, source: "酷狗，翻译来自网易云")
-                }
-                return kugouResult
-            }
-            if let neteaseResult { return neteaseResult }
-            return await lrclib(track)
+        let cjk = Matcher.hasCJK(track.title + track.artist)
+        func gap(_ r: LyricsResult) -> Double { r.duration > 0 ? abs(r.duration - track.duration) : 99 }
+
+        // 中日韩的歌网易云基本都有，而且回得快，先只问它；它没有或者版本对不上再问 LRCLIB。其他歌两边都问
+        async let neteaseTask = netease(track)
+        var lrclibResult = cjk ? nil : await lrclib(track)
+        let neteaseResult = await neteaseTask
+        if cjk, neteaseResult.map({ gap($0) >= 4 }) ?? true { lrclibResult = await lrclib(track) }
+
+        let reference = [neteaseResult, lrclibResult].compactMap { $0 }.min { gap($0) < gap($1) }
+        func consistent(_ r: LyricsResult) -> Bool {
+            guard let reference else { return true }
+            return agrees(r.lines, with: reference.lines) && agrees(reference.lines, with: r.lines)
         }
 
-        // 其他歌曲：LRCLIB 有逐词时间轴就用它，没有的话看酷狗有没有
-        let lrclibResult = await lrclib(track)
-        if let lrclibResult, lrclibResult.lines.contains(where: { $0.words != nil }) { return lrclibResult }
-        if let kugouResult = await kugou(track) { return kugouResult }
-        if let lrclibResult { return lrclibResult }
-        return await netease(track)
+        // 英文歌优先用 LRCLIB 的逐词歌词
+        if !cjk, let lrclibResult, lrclibResult.lines.contains(where: { $0.words != nil }), consistent(lrclibResult) {
+            return lrclibResult
+        }
+
+        let kugouResult = await kugou(track, reference: reference?.lines)
+        if var kugouResult, kugouResult.verified {
+            // 网易云的翻译是人工的，有的话带上。前提是两边确实是同一个版本
+            if let neteaseResult, neteaseResult.lines.contains(where: { $0.translation != nil }),
+               agrees(kugouResult.lines, with: neteaseResult.lines) {
+                kugouResult.lines = borrowTranslations(for: kugouResult.lines, from: neteaseResult.lines)
+                kugouResult.source = "酷狗，翻译来自网易云"
+            }
+            return kugouResult
+        }
+
+        guard let reference else {
+            guard var kugouResult else { return nil }
+            kugouResult.source = "酷狗，没能和别的来源核对"
+            return kugouResult
+        }
+        // 酷狗和参照对不上。一般信参照；只有参照的版本明显不对、酷狗的时长反而吻合时才信酷狗
+        if var kugouResult, gap(reference) >= 4, gap(kugouResult) < 2 {
+            kugouResult.source = "酷狗，没能和别的来源核对"
+            return kugouResult
+        }
+        if let lrclibResult, lrclibResult.lines.contains(where: { $0.words != nil }), consistent(lrclibResult) {
+            return lrclibResult
+        }
+        return reference
     }
 
     /// 两边时间轴略有出入，按开始时间最接近的一行配对
@@ -401,7 +432,7 @@ enum LyricsFetcher {
             "album_name": track.album, "duration": String(Int(track.duration.rounded())),
         ]), let obj = await json(u, headers: headers) as? [String: Any],
            let lines = lines(from: obj) {
-            return LyricsResult(lines: lines, source: "LRCLIB")
+            return LyricsResult(lines: lines, source: "LRCLIB", duration: obj["duration"] as? Double ?? 0)
         }
 
         guard let u = url("https://lrclib.net/api/search", [
@@ -420,7 +451,9 @@ enum LyricsFetcher {
         }.sorted { ($0.0, $0.1) > ($1.0, $1.1) }
 
         for (_, _, item) in ranked.prefix(3) {
-            if let lines = lines(from: item) { return LyricsResult(lines: lines, source: "LRCLIB") }
+            if let lines = lines(from: item) {
+                return LyricsResult(lines: lines, source: "LRCLIB", duration: item["duration"] as? Double ?? 0)
+            }
         }
         return nil
     }
@@ -460,15 +493,16 @@ enum LyricsFetcher {
         guard !candidates.isEmpty else { return nil }
 
         // 同分时按酷狗自己的推荐分排
-        let ranked = candidates.compactMap { c -> (Int, Int, String, String)? in
+        let ranked = candidates.compactMap { c -> (Int, Int, String, String, Double)? in
             guard let key = c["accesskey"] as? String else { return nil }
             let id = (c["id"] as? String) ?? (c["id"] as? Int).map(String.init) ?? ""
             // 酷狗上翻唱版本很多，时间轴和原唱对不上，所以歌手必须对得上
             guard Matcher.artistMatches(track, [c["singer"] as? String ?? ""]) else { return nil }
+            let duration = (c["duration"] as? Double ?? 0) / 1000
             let s = Matcher.score(
                 track: track, name: c["song"] as? String ?? "", artists: [c["singer"] as? String ?? ""],
-                duration: (c["duration"] as? Double ?? 0) / 1000)
-            return s >= 4 && !id.isEmpty ? (s, c["score"] as? Int ?? 0, id, key) : nil
+                duration: duration)
+            return s >= 4 && !id.isEmpty ? (s, c["score"] as? Int ?? 0, id, key, duration) : nil
         }.sorted { ($0.0, $0.1) > ($1.0, $1.1) }
 
         // 酷狗的歌词是用户上传的，同一首歌常有好几份，其中可能混着时间轴整体偏移的。
@@ -482,21 +516,46 @@ enum LyricsFetcher {
             for await (i, lines) in group { out[i] = lines }
             return out
         }
-        let valid = fetched.compactMap { $0 }
+        // 同一份文件常被重复上传好几次，重复的只算一份，不然一份错的传了四遍就成了“多数”
+        var seen = Set<String>()
+        var valid: [(lines: [LyricLine], duration: Double)] = []
+        for (i, lines) in fetched.enumerated() {
+            guard let lines else { continue }
+            let signature = lines.prefix(12).map { String(Int(($0.time * 10).rounded())) }.joined(separator: ",")
+            if seen.insert(signature).inserted { valid.append((lines, top[i].4)) }
+        }
         guard !valid.isEmpty else { return nil }
 
+        var verified = false
+        if let reference {
+            // 参照是另一家的数据，和酷狗的错不会错到一块去。有对得上的版本就只在这些里面选
+            let confirmed = valid.filter { agrees($0.lines, with: reference) }
+            if !confirmed.isEmpty {
+                valid = confirmed
+                verified = true
+            } else {
+                // 一份都对不上：常见的是同一个录音、前面多了或少了一段空白，整体差一个固定的时间。
+                // 这种把酷狗的时间整体挪一下就行，每个字的时间还能留着
+                let shifted = valid.compactMap { v in aligned(v.lines, to: reference).map { (lines: $0, duration: v.duration) } }
+                if !shifted.isEmpty {
+                    valid = shifted
+                    verified = true
+                }
+            }
+        }
+
+        // 剩下的里面选和别的版本最一致的；没有参照可核对时，时长和正在放的这首吻合的多算一票半
         var best = 0
         var bestSupport = -1.0
         for (i, candidate) in valid.enumerated() {
-            var support = 0.0
-            for (j, other) in valid.enumerated() where j != i && agrees(candidate, with: other) { support += 1 }
-            if let reference, agrees(candidate, with: reference) { support += 1.5 }
+            var support = Double(valid.enumerated().filter { $0.offset != i && agrees(candidate.lines, with: $0.element.lines) }.count)
+            if !verified, abs(candidate.duration - track.duration) < 2 { support += 1.5 }
             if support > bestSupport {
                 best = i
                 bestSupport = support
             }
         }
-        return LyricsResult(lines: valid[best], source: "酷狗")
+        return LyricsResult(lines: valid[best].lines, source: "酷狗", duration: valid[best].duration, verified: verified)
     }
 
     private static func download(id: String, key: String, headers: [String: String]) async -> [LyricLine]? {
@@ -513,6 +572,44 @@ enum LyricsFetcher {
     private static func looksSane(_ lines: [LyricLine]) -> Bool {
         if lines.prefix(5).contains(where: { $0.text.contains("翻唱") }) { return false }
         return !lines.contains { ($0.words ?? []).contains { $0.duration > 12 } }
+    }
+
+    /// 按歌词文字把两份歌词的行对起来，看时间是不是整体差一个固定的值。
+    /// 是的话返回挪好的歌词；差得忽多忽少（节奏不同的另一个版本）就返回 nil。
+    static func aligned(_ lines: [LyricLine], to reference: [LyricLine]) -> [LyricLine]? {
+        let refs = reference.map { (Matcher.norm($0.text), $0.time) }.filter { $0.0.count >= 4 }
+        // 参照的一行有时等于这边的两行，所以只要求开头一样。副歌会重复，一行可能配上好几处，全都记下来
+        var diffs: [Double] = []
+        var matched = 0
+        for line in lines {
+            let text = Matcher.norm(line.text)
+            guard text.count >= 4 else { continue }
+            let found = refs.filter { $0.0.hasPrefix(text) }.map { $0.1 - line.time }
+            if !found.isEmpty { matched += 1 }
+            diffs += found
+        }
+        guard matched >= 6 else { return nil }
+        // 真正的偏移是出现最多的那个差值，配错的副歌会散在别处
+        var best = 0.0
+        var bestCount = 0
+        for d in diffs {
+            let count = diffs.filter { abs($0 - d) < 0.5 }.count
+            if count > bestCount {
+                best = d
+                bestCount = count
+            }
+        }
+        guard Double(bestCount) >= Double(matched) * 0.6 else { return nil }
+        let near = diffs.filter { abs($0 - best) < 0.5 }.sorted()
+        let shift = near[near.count / 2]
+        guard abs(shift) > 0.3, abs(shift) < 90 else { return nil }
+
+        let moved = lines.map { line in
+            LyricLine(
+                time: max(0, line.time + shift), text: line.text, translation: line.translation,
+                words: line.words?.map { LyricWord(start: max(0, $0.start + shift), duration: $0.duration, text: $0.text) })
+        }
+        return agrees(moved, with: reference) ? moved : nil
     }
 
     /// 参照歌词里的大多数行，都能在这份歌词里找到开始时间相近的一行，才算同一个版本
@@ -537,7 +634,7 @@ enum LyricsFetcher {
               let result = obj["result"] as? [String: Any],
               let songs = result["songs"] as? [[String: Any]] else { return nil }
 
-        let ranked = songs.compactMap { song -> (Int, Int)? in
+        let ranked = songs.compactMap { song -> (Int, Int, Double)? in
             guard let id = song["id"] as? Int else { return nil }
             let artists = (song["ar"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
             let duration = (song["dt"] as? Double ?? 0) / 1000
@@ -545,10 +642,10 @@ enum LyricsFetcher {
             if !Matcher.artistMatches(track, artists), abs(duration - track.duration) > 1.5 { return nil }
             let s = Matcher.score(
                 track: track, name: song["name"] as? String ?? "", artists: artists, duration: duration)
-            return (s, id)
+            return (s, id, duration)
         }.filter { $0.0 >= 4 }.sorted { $0.0 > $1.0 }
 
-        for (_, id) in ranked.prefix(3) {
+        for (_, id, duration) in ranked.prefix(3) {
             guard let u = url("https://music.163.com/api/song/lyric", [
                 "id": String(id), "lv": "1", "tv": "1",
             ]), let obj = await json(u, headers: headers) as? [String: Any],
@@ -558,7 +655,7 @@ enum LyricsFetcher {
             if let t = (obj["tlyric"] as? [String: Any])?["lyric"] as? String {
                 lines = LRC.merge(lines, translation: LRC.parse(t))
             }
-            return LyricsResult(lines: lines, source: "网易云")
+            return LyricsResult(lines: lines, source: "网易云", duration: duration)
         }
         return nil
     }

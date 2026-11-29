@@ -305,7 +305,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var track: TrackInfo?
     private var lyrics: LyricsState = .idle
     private var cache: [String: LyricsResult] = [:]
-    private var sourceOverride: [String: String] = [:]
     private var basePosition = 0.0
     private var baseTime = CACurrentMediaTime()
     /// 还没补上的对时误差，在 render 里一点点摊掉，不让进度突然跳一下
@@ -341,7 +340,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var visible = true { didSet { defaults.set(visible, forKey: "visible") } }
     private var locked = false { didSet { defaults.set(locked, forKey: "locked") } }
     /// 正数表示歌词提前
-    private var offset = 0.0 { didSet { defaults.set(offset, forKey: "offset") } }
+    /// 当前这首歌的歌词时间偏移，正数是歌词提前。每首歌单独记在 SongMemory 里
+    private var offset = 0.0
+    private weak var offsetSlider: NSSlider?
+    private weak var offsetLabel: NSTextField?
     private var lastSignature = ""
     private var shownMain: String?
     private var shownSub: String?
@@ -351,7 +353,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Prefs.register()
         visible = defaults.bool(forKey: "visible")
         locked = defaults.bool(forKey: "locked")
-        offset = defaults.double(forKey: "offset")
         poller.onResult = { [weak self] result, at in self?.apply(result, sampledAt: at) }
         NotificationCenter.default.addObserver(
             self, selector: #selector(defaultsChanged), name: UserDefaults.didChangeNotification, object: nil)
@@ -562,14 +563,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 不常用的两组收进子菜单：对不上时调时间，配错了换来源
         let timing = NSMenu()
-        add(timing, "提前 0.5 秒", #selector(offsetEarlier))
-        add(timing, "延后 0.5 秒", #selector(offsetLater))
+        let sliderItem = NSMenuItem()
+        sliderItem.view = makeOffsetView()
+        timing.addItem(sliderItem)
+        timing.addItem(.separator())
         add(timing, "重置", #selector(offsetReset))
-        let timingTitle = offset == 0 ? "歌词时间" : String(format: "歌词时间（%+.1f 秒）", offset)
+        let timingTitle = offset == 0 ? "歌词时间" : String(format: "歌词时间（%+.2f 秒）", offset)
         menu.addItem(withTitle: timingTitle, action: nil, keyEquivalent: "").submenu = timing
 
         if let track {
-            let current = sourceOverride[track.key] ?? "auto"
+            let current = SongMemory.source(for: track.key) ?? "auto"
             let sub = NSMenu()
             if case .loaded(let r) = lyrics {
                 let wordSync = r.lines.contains { $0.words != nil }
@@ -696,9 +699,55 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleVisible() { visible.toggle(); applyAppearance() }
     @objc private func toggleMenuBar() { defaults.set(!Prefs.menuBarLyrics, forKey: "menuBarLyrics") }
     @objc private func toggleLocked() { locked.toggle(); applyAppearance() }
-    @objc private func offsetEarlier() { offset += 0.5; flashOffset() }
-    @objc private func offsetLater() { offset -= 0.5; flashOffset() }
-    @objc private func offsetReset() { offset = 0; flashOffset() }
+    /// 快捷键一次挪 0.1 秒，菜单里的滑块和两头的按钮是 0.05 秒一格
+    @objc private func offsetEarlier() { setOffset(offset + 0.1) }
+    @objc private func offsetLater() { setOffset(offset - 0.1) }
+    @objc private func offsetReset() { setOffset(0) }
+    @objc private func offsetNudgeEarlier() { setOffset(offset + 0.05) }
+    @objc private func offsetNudgeLater() { setOffset(offset - 0.05) }
+    @objc private func offsetSlid(_ sender: NSSlider) { setOffset(sender.doubleValue) }
+
+    /// 改当前这首歌的偏移，并记下来，下次放到这首歌自动套用
+    private func setOffset(_ value: Double) {
+        offset = min(10, max(-10, (value * 20).rounded() / 20))
+        if let track { SongMemory.setOffset(offset, for: track.key) }
+        offsetSlider?.doubleValue = offset
+        offsetLabel?.stringValue = offsetText
+        flashText = "歌词时间：" + offsetText
+        flashUntil = CACurrentMediaTime() + 1.5
+    }
+
+    private var offsetText: String {
+        offset == 0 ? "没有偏移" : String(format: "%@ %.2f 秒", offset > 0 ? "提前" : "延后", abs(offset))
+    }
+
+    /// 菜单里调歌词时间的那一块：上面是当前的值，下面是滑块，两头的按钮一次挪一格
+    private func makeOffsetView() -> NSView {
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 58))
+        let label = NSTextField(labelWithString: offsetText)
+        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        label.textColor = .secondaryLabelColor
+        label.alignment = .center
+        label.frame = NSRect(x: 0, y: 34, width: 300, height: 16)
+        view.addSubview(label)
+        offsetLabel = label
+
+        let slider = NSSlider(value: offset, minValue: -5, maxValue: 5, target: self, action: #selector(offsetSlid))
+        slider.isContinuous = true
+        slider.frame = NSRect(x: 62, y: 6, width: 176, height: 24)
+        view.addSubview(slider)
+        offsetSlider = slider
+
+        for (title, x, action) in [("延后", 12.0, #selector(offsetNudgeLater)), ("提前", 242.0, #selector(offsetNudgeEarlier))] {
+            let button = NSButton(title: title, target: self, action: action)
+            button.bezelStyle = .inline
+            button.controlSize = .small
+            button.font = .systemFont(ofSize: 11)
+            button.frame = NSRect(x: x, y: 8, width: 46, height: 20)
+            view.addSubview(button)
+        }
+        return view
+    }
     /// “音乐”退出时跟着退出（设置里可以开）
     @objc private func appTerminated(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
@@ -706,11 +755,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openReleases() { NSWorkspace.shared.open(Updater.releasesPage) }
-
-    private func flashOffset() {
-        flashText = offset == 0 ? "歌词时间：没有偏移" : String(format: "歌词时间：%@ %.1f 秒", offset > 0 ? "提前" : "延后", abs(offset))
-        flashUntil = CACurrentMediaTime() + 1.5
-    }
 
     @objc private func checkForUpdate() {
         guard Prefs.checkUpdates else { return }
@@ -762,7 +806,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func pickSource(_ sender: NSMenuItem) {
         guard let track, let id = sender.representedObject as? String else { return }
-        sourceOverride[track.key] = id == "auto" ? nil : id
+        SongMemory.setSource(id == "auto" ? nil : id, for: track.key)
         cache[track.key] = nil
         loadLyrics(for: track)
     }
@@ -804,6 +848,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if state.track != track {
             trackChangedAt = now
             track = state.track
+            offset = SongMemory.offset(for: state.track.key)
             loadLyrics(for: state.track)
         }
     }
@@ -815,9 +860,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lyrics = .loading
         Task { @MainActor in
-            let source = self.sourceOverride[track.key] ?? "auto"
+            let source = SongMemory.source(for: track.key) ?? "auto"
             let result = await LyricsFetcher.fetch(track, only: source)
-            guard self.track == track, (self.sourceOverride[track.key] ?? "auto") == source else { return }
+            guard self.track == track, (SongMemory.source(for: track.key) ?? "auto") == source else { return }
             if let result {
                 self.cache[track.key] = result
                 self.lyrics = .loaded(result)

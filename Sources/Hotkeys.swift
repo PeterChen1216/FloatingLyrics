@@ -58,8 +58,8 @@ enum HotkeyAction: Int, CaseIterable, Identifiable {
         switch self {
         case .toggleVisible: return "显示 / 隐藏悬浮歌词"
         case .toggleLocked: return "锁定 / 解锁"
-        case .earlier: return "歌词提前 0.5 秒"
-        case .later: return "歌词延后 0.5 秒"
+        case .earlier: return "歌词提前 0.1 秒"
+        case .later: return "歌词延后 0.1 秒"
         }
     }
 

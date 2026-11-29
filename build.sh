@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="0.3.3"
+VERSION="0.3.4"
 MIN_MACOS="13.0"
 APP="build/FloatingLyrics.app"
 ZIP="dist/FloatingLyrics-$VERSION.zip"
