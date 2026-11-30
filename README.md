@@ -120,7 +120,7 @@ Mac 上做歌词的开源软件，比较有名的是 [LyricFever](https://github
 每个版本的发布页里还有一个同名的 `.sha256` 文件，是安装包的 SHA-256 校验值。想确认下载的文件没被改过，把两个文件放在同一个文件夹里，在那个文件夹里运行（文件名换成你下载的版本）：
 
 ```bash
-shasum -a 256 -c FloatingLyrics-0.3.4.zip.sha256
+shasum -a 256 -c FloatingLyrics-0.3.5.zip.sha256
 ```
 
 显示 `OK` 就是一致的。
