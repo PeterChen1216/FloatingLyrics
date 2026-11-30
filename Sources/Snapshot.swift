@@ -289,8 +289,17 @@ enum Snapshot {
                     }
                 }
 
+                // 切歌按钮右边的歌名和歌手
+                let info = NSAttributedString(
+                    string: "晚风里 · 南岸",
+                    attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.white])
+                let pill = NSRect(x: bar.minX + 84, y: bar.maxY - 28, width: ceil(info.size().width) + 16, height: 22)
+                c("#0000008C").setFill()
+                NSBezierPath(roundedRect: pill, xRadius: 8, yRadius: 8).fill()
+                info.draw(at: NSPoint(x: pill.minX + 8, y: pill.midY - info.size().height / 2))
+
                 let caption = NSAttributedString(
-                    string: locked ? "锁定：鼠标点的是后面的窗口，移上来只出现锁和切歌按钮" : "解锁：可以拖动。鼠标移上来会出现按钮和两端的拖动条",
+                    string: locked ? "锁定：鼠标点的是后面的窗口，移上来只出现锁、切歌按钮和歌名" : "解锁：可以拖动。鼠标移上来会出现按钮、歌名和两端的拖动条",
                     attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: c("#FFFFFFCC")])
                 caption.draw(at: NSPoint(x: bar.midX - caption.size().width / 2, y: 50))
             }

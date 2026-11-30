@@ -169,6 +169,12 @@ final class BarButton: NSButton {
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
 }
 
+/// 歌名和歌手的小标签，只是给人看的，不拦鼠标
+final class InfoPill: NSView {
+    let label = PassthroughLabel(labelWithString: "")
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class DragView: NSView {
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
@@ -302,7 +308,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let nextButton = BarButton()
     private let handles = [ResizeHandle(), ResizeHandle()]
 
-    private var track: TrackInfo?
+    private let infoPill = InfoPill()
+    private var track: TrackInfo? { didSet { if track != oldValue { updateInfo() } } }
     private var lyrics: LyricsState = .idle
     private var cache: [String: LyricsResult] = [:]
     private var basePosition = 0.0
@@ -502,6 +509,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         nextButton.toolTip = "下一首"
         updatePlayButton()
 
+        // 切歌按钮右边跟一个小标签，写着歌名和歌手，也是鼠标移上来才出现。太长就截断，不会伸到锁那边
+        let label = infoPill.label
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textColor = .white
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        infoPill.wantsLayer = true
+        infoPill.layer?.cornerRadius = 8
+        infoPill.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
+        infoPill.translatesAutoresizingMaskIntoConstraints = false
+        infoPill.addSubview(label)
+        background.addSubview(infoPill)
+        NSLayoutConstraint.activate([
+            infoPill.topAnchor.constraint(equalTo: background.topAnchor, constant: 6),
+            infoPill.heightAnchor.constraint(equalToConstant: 22),
+            infoPill.leadingAnchor.constraint(equalTo: nextButton.trailingAnchor, constant: 4),
+            infoPill.trailingAnchor.constraint(lessThanOrEqualTo: lockButton.leadingAnchor, constant: -6),
+            label.leadingAnchor.constraint(equalTo: infoPill.leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: infoPill.trailingAnchor, constant: -8),
+            label.centerYAnchor.constraint(equalTo: infoPill.centerYAnchor),
+        ])
+        updateInfo()
+
         panel.contentView = background
         panel.setFrameAutosaveName("LyricsPanel")
     }
@@ -657,11 +688,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lockButton.animator().alphaValue = on ? 1 : 0
             closeButton.animator().alphaValue = on ? 1 : 0
             playbackButtons.forEach { $0.animator().alphaValue = on ? 1 : 0 }
+            infoPill.animator().alphaValue = on ? 1 : 0
         }
         handles.forEach { $0.showsGrip = on }
     }
 
     private var playbackButtons: [NSButton] { [previousButton, playButton, nextButton] }
+
+    private func updateInfo() {
+        let parts = [track?.title, track?.artist].compactMap { $0 }.filter { !$0.isEmpty }
+        infoPill.label.stringValue = parts.joined(separator: " · ")
+        infoPill.isHidden = parts.isEmpty
+    }
 
     private func updatePlayButton() {
         playButton.image = NSImage(
